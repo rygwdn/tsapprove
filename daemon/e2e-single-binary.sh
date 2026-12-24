@@ -78,7 +78,7 @@ case "$(uname -s)" in
   *) fail "unsupported e2e platform: $(uname -s)" ;;
 esac
 grep -q "socket = \"$WORK/prefix/var/run/tsapprove/control.sock\"" "$WORK/prefix/etc/tsapprove/config.toml" || fail "config socket path"
-grep -q "socket_gid = 20" "$WORK/prefix/etc/tsapprove/config.toml" || fail "config socket_gid"
+grep -q "socket_gid = $GROUP_GID" "$WORK/prefix/etc/tsapprove/config.toml" || fail "config socket_gid"
 grep -q "rp_id = \"approve.example.ts.net\"" "$WORK/prefix/etc/tsapprove/config.toml" || fail "config rp_id"
 grep -q "host_stable_id = \"0000" "$WORK/prefix/etc/tsapprove/config.toml" || fail "config host_stable_id"
 note "staged files verified"
