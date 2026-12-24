@@ -62,11 +62,21 @@ step "setup -dev -prefix staging"
   -policy-identities "approver@example.org" >"$WORK/setup1" 2>&1 || fail "setup -dev: $(cat "$WORK/setup1")"
 cat "$WORK/setup1" >>"$LOG"
 test -f "$WORK/prefix/etc/tsapprove/config.toml" || fail "config not staged"
-test -f "$WORK/prefix/share/tsapprove/launchd/dev.tsapprove.daemon.plist" || fail "daemon plist not staged"
-test -f "$WORK/prefix/share/tsapprove/launchd/dev.tsapprove.ui.plist" || fail "ui plist not staged"
-grep -q "dev.tsapprove.daemon" "$WORK/prefix/share/tsapprove/launchd/dev.tsapprove.daemon.plist" || fail "plist label"
-grep -q "<string>daemon</string>" "$WORK/prefix/share/tsapprove/launchd/dev.tsapprove.daemon.plist" || fail "plist argv daemon"
-grep -q "<string>-service</string>" "$WORK/prefix/share/tsapprove/launchd/dev.tsapprove.daemon.plist" || fail "plist -service"
+case "$(uname -s)" in
+  Darwin)
+    test -f "$WORK/prefix/share/tsapprove/launchd/dev.tsapprove.daemon.plist" || fail "daemon plist not staged"
+    test -f "$WORK/prefix/share/tsapprove/launchd/dev.tsapprove.ui.plist" || fail "ui plist not staged"
+    grep -q "dev.tsapprove.daemon" "$WORK/prefix/share/tsapprove/launchd/dev.tsapprove.daemon.plist" || fail "plist label"
+    grep -q "<string>daemon</string>" "$WORK/prefix/share/tsapprove/launchd/dev.tsapprove.daemon.plist" || fail "plist argv daemon"
+    grep -q "<string>-service</string>" "$WORK/prefix/share/tsapprove/launchd/dev.tsapprove.daemon.plist" || fail "plist -service"
+    ;;
+  Linux)
+    test -f "$WORK/prefix/share/tsapprove/systemd/tsapprove-daemon.service" || fail "daemon unit not staged"
+    test -f "$WORK/prefix/share/tsapprove/systemd/tsapprove-ui.service" || fail "ui unit not staged"
+    grep -q "ExecStart=.*daemon -service" "$WORK/prefix/share/tsapprove/systemd/tsapprove-daemon.service" || fail "systemd daemon ExecStart"
+    ;;
+  *) fail "unsupported e2e platform: $(uname -s)" ;;
+esac
 grep -q "socket = \"$WORK/prefix/var/run/tsapprove/control.sock\"" "$WORK/prefix/etc/tsapprove/config.toml" || fail "config socket path"
 grep -q "socket_gid = 20" "$WORK/prefix/etc/tsapprove/config.toml" || fail "config socket_gid"
 grep -q "rp_id = \"approve.example.ts.net\"" "$WORK/prefix/etc/tsapprove/config.toml" || fail "config rp_id"
