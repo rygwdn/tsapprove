@@ -1,0 +1,562 @@
+# tsapprove — design spec (draft v0.2)
+
+Working name. One host, one binary pair, no hub.
+
+A host-local privilege-approval gate: an unprivileged process asks to run a command
+as root; the request surfaces on the operator's phone over the tailnet; the operator
+approves with a passkey (WebAuthn, user verification required); only then does the
+root component execute that exact argv.
+
+Modelled on `douglasjordan2/sudo-approve`, with three deliberate departures:
+
+1. **No hub, one passkey per host.** Every host is self-contained: its own passkey
+   registry, its own `*.ts.net` RP ID, its own policy, its own audit log. A stolen
+   passkey or compromised UI on one host grants no access to any other host.
+2. **Tailscale is the front door and the identity source.** The set of humans and
+   devices allowed to *reach* the approval page is expressed in the tailnet policy
+   file and enforced by WireGuard peers, not by our code. Tailscale is embedded via
+   `tsnet` (no system daemon, no `tailscale serve`).
+3. **A verified security kernel.** The decision logic is written in **Dafny** and
+   compiled to a Go package (`dafny build --target:go`) imported directly by the
+   daemon — one Go binary, zero FFI. The protocol state machine is modelled in
+   **Quint** and checked with **Apalache** / **TLC**, with implementation traces
+   validated against the model.
+
+---
+
+## 1. Trust model
+
+### Components
+
+| Component | Privilege | Network | Trusted for |
+| --- | --- | --- | --- |
+| `tsapprove-core` (Dafny → Go) | library, no I/O | — | the decision itself (Dafny/Z3-verified) |
+| `tsapproved` | root | unix socket only | credentials, state, exec, audit |
+| `tsapprove-ui` | unprivileged | embedded `tsnet` node, TLS :443 | reachability filtering, page rendering |
+| `tsapprove` | caller's uid | unix socket | nothing |
+
+`tsapproved` has **no network listener**. `tsapprove-ui` has **no root** and cannot
+execute anything. They speak over a unix socket (`/run/tsapprove/control.sock`,
+`root:tsapprove` 0660, peer credentials checked) carrying JSON.
+
+### What each gate is worth
+
+Two gates, deliberately unequal:
+
+- **Tailnet ACL** decides who can open a TCP connection to the approval page at all.
+  Enforced by the tailnet's packet filter on the *client* side, so a peer not named in
+  the grant cannot connect — our code never sees the packet.
+- **Passkey registry** decides who can approve. This is the authority. It lives in
+  `tsapproved`, in root-owned storage, and is the only thing that can authorise
+  execution.
+
+Consequence, stated plainly: **compromise of `tsapprove-ui` is denial of service plus
+UI deception, not execution.** An attacker who takes over the UI process can show the
+operator a command other than the one in the statement (see §10), and can lie about
+`WhoIs` results — but cannot produce a signature from a registered authenticator over
+a challenge it did not receive from `tsapproved`. Tailscale identity is a reachability
+filter; the passkey is the authority. That is the honest division.
+
+### Trusted computing base (assumed, not proven)
+
+- the kernel, `execve`, Go runtime, and the Dafny-to-Go compiler backend;
+- cryptographic primitives (`crypto/sha256`, `crypto/ecdsa`, `crypto/ed25519`) and
+  WebAuthn assertion parsing (`go-webauthn/webauthn`, or the small COSE verifier);
+- the WebAuthn authenticator and the phone OS behind it (Face ID, secure enclave);
+- Tailscale's answer to `LocalClient().WhoIs()` (control plane signs the netmap);
+- Dafny/Z3 and Quint/Apalache/TLC soundness.
+
+Everything in this list is named in the spec so that "formally verified" never gets to
+mean more than it does.
+
+---
+
+## 2. Identity and admission (Tailscale)
+
+### Embedded node
+
+`tsapprove-ui` embeds a `tsnet.Server` (tagged, e.g. `tag:tsapprove-web`), terminates
+TLS on `:443` using the node's `*.ts.net` certificate (`ListenTLS`), and answers only
+on the tailnet interface. `rp_id` and `origin` are derived from that host's `*.ts.net`
+FQDN, so each host's passkeys are bound strictly to that host.
+
+### The grant
+
+Admission lives in the tailnet policy file. A grant names who may connect, on which
+port, and hands the app a capability it can read:
+
+```jsonc
+"grants": [
+  {
+    "src": ["group:approvers", "tag:operator-laptop"],
+    "dst": ["tag:tsapprove-web"],
+    "ip": ["tcp:443"],
+    "app": {
+      "example.com/cap/tsapprove": [{ "role": "approver" }]
+    }
+  }
+]
+```
+
+- `src` is where "specific users, devices, or devices with a tag" is expressed —
+  `user@example.com`, `group:…`, `tag:…`. Tags are the right tool for machines, not
+  people: a tagged device has no user identity, so anything running on it inherits the
+  tag's access. Human approvers should be named as users or via a group.
+- `ip: ["tcp:443"]` means peers outside `src` cannot open the connection at all.
+- `app` gives `tsapprove-ui` something to read back per-connection: `WhoIs()` returns
+  `CapMap`, and the app requires `example.com/cap/tsapprove` with `role: approver`.
+  This is how a *role* (approver vs. observer) reaches the app without a second config
+  file, and it is the Tailscale-native way to express "these principals may approve".
+
+### Per-connection identity
+
+On each accepted connection: `LocalClient().WhoIs(ctx, r.RemoteAddr)` →
+`{ LoginName, Node.StableID, Node.Tags, CapMap, Node.Addresses }`, normalised into a
+`PeerIdentity` struct. Rules:
+
+- `WhoIs` fails → 403, log.
+- **self-connection rejected**: a local process dialling the node's *own* tailnet IP
+  arrives with the node's own address as the source, and `WhoIs` answers "you". That
+  would make any local user look like the node's owner. Reject when the peer node is
+  self.
+- **routed traffic rejected**: if the source address is not in the peer node's own
+  `Addresses` (i.e. it arrived through a subnet router or exit node), the identity is
+  the router's, not the human's. Reject.
+- per-device allowlisting (a specific machine, not a tag) is a local config list of
+  `Node.StableID`s, because the policy file cannot name an individual device.
+
+### What Tailscale does not do for us
+
+It does not decide whether a command may run, and it is not in the audit chain. It
+answers "who is on the other end" and "may they reach this port".
+
+---
+
+## 3. The approval statement
+
+The unit of approval is a byte string, not a sentence. It is built from argv, never
+from a shell string, and it is what the signature commits to.
+
+```
+statement :=
+    "tsapprove/v1\0"          // 13-byte domain separator
+    host_stable_id             // 32 bytes, this host's tailnet node stable ID
+    approval_id                // 16 bytes, random
+    nonce                      // 16 bytes, random, single use
+    issued_at                  // u64, unix seconds, big-endian
+    expires_at                 // u64
+    requester_uid              // u32
+    argv_count                 // u32, then argv_count × (u32 len || bytes)
+    cwd                        // u32 len || bytes
+    env_count                  // u32, then env_count × (u32 klen || k || u32 vlen || v)
+    reason                     // u32 len || bytes
+```
+
+Fixed-width fields first, then length-prefixed sequences, big-endian throughout, no
+optional fields, no trailing bytes permitted. This is chosen so that **encode is
+injective** — no two distinct statements produce the same bytes — which is a Dafny
+lemma obligation (§7, P1), not an assertion. `Decode(Encode(s)) == Some(s)` and
+`Decode(bytes) == None` on anything malformed or non-canonical.
+
+Environment is explicit: the caller does not inherit an environment. The daemon
+supplies a fixed base (`PATH=/usr/sbin:/usr/bin:/sbin:/bin`, `LANG=C`) plus whatever
+the statement names. Nothing ambient leaks into a root execution.
+
+### The challenge
+
+```
+challenge = SHA-256("tsapprove/challenge/v1\0" || statement)
+```
+
+The WebAuthn challenge is derived from the statement (`webauthn.WithChallenge(challenge)`
+in `go-webauthn/webauthn`), so the authenticator's signature is over the command itself.
+Two consequences worth having:
+
+- **No signing key.** The hub design needed an Ed25519 key to tell the executor "the
+  hub approved this". Here the approval *is* a signature over the statement, made by a
+  key that never leaves the authenticator. There is no host-side approval key to steal.
+- **Offline-verifiable audit.** An auditor holding the log can recompute the challenge
+  from the logged statement and check the stored assertion against it, with no access
+  to the machine's state.
+
+`tsapproved` still stores the pending statement by id and re-checks the hash at
+verification time, so a race that mutates the pending record is caught.
+
+### Display
+
+`Render(statement)` is a pure Dafny-verified function producing the text the operator
+reads: the argv, one per line, quoted unambiguously; cwd; requester uid; expiry; and a
+short `statement_hash` (first 8 bytes of the challenge, hex) that also appears in the
+audit log and in the caller's terminal. The page shows exactly `Render(statement)` —
+the same function the daemon uses when logging, so "what you saw" is a testable
+equality.
+
+---
+
+## 4. Ceremony
+
+### Enrollment (once per host, root at the console)
+
+1. `tsapproved enroll` opens a 5-minute window and prints a URL + QR for
+   `https://<fqdn>/enroll#<token>`. The token is single-use, lives in the fragment so
+   it is never logged or sent in a Referer, and dies with the window.
+2. The page runs `navigator.credentials.create` with `rp_id = <fqdn>`,
+   `userVerification: "required"`, `residentKey: "required"`, `attestation: "none"`.
+3. `tsapproved` verifies the registration response via `go-webauthn/webauthn`, stores
+   `{ credential_id, public_key, sign_count, aaguid, transports, label, bound_identity,
+   bound_device, created_at }`. `bound_identity` is the `WhoIs` identity of the peer
+   that performed enrollment and `bound_device` its stable node ID: the credential is
+   bound to the **(identity, device) pair**, and approvals must present both halves
+   (no broad OR grants).
+4. Each authenticator is enrolled separately per host.
+
+Enrollment is only reachable while a window is open, and only from the console. A
+closed window is a 404.
+
+Provisioning (config, groups, the unprivileged UI service account, the launchd/
+systemd service definitions) is `tsapprove setup` (§6): idempotent, root-only
+outside `--dev --prefix` staging, system operations only through `--apply`. The
+root-install shape passes the host's **short** tsnet `Hostname` only —
+`sudo tsapprove setup auth-node --apply` — and everything else is derived
+from the login: the FQDN is the node's observed DNS name (`Status.Self.DNSName`,
+trailing dot stripped; the tsnet Hostname is the short name), the node's stable
+ID (`Self.ID`) is captured into `host_stable_id`, and the authenticated sign-in
+user (`Status.User[Self.UserID].LoginName`, present even for tagged nodes;
+`UserProfile` over the Local API is the fallback) becomes `policy.identities` —
+the first approver. If no human identity can be attributed (no login ran, the
+login reports none, and neither the override nor an existing config supplies
+one), setup **fails closed**: it refuses to write a config with an empty
+`policy.identities` and says to pass `--policy-identities <tailnet login>`.
+Explicit overrides `--fqdn`, `--host-stable-id` and `--policy-identities` still
+work for pinned values; `--dev` staging cannot do a live login, so it must pass
+`--fqdn` (and `--policy-identities`) explicitly. With both flags, `--login` runs
+**before** `--apply`: the interactive tailnet node
+registration happens as root into the persistent UI state dir while that dir is
+still root-owned, and the `--apply` provisioning then hands the whole dir
+(0700, tsnet state included) to the dedicated UI service account in one chown —
+a login performed after the chown would leave root-owned state files inside the
+account's dir, which the unprivileged UI could neither read nor replace. A
+`--login`-only re-run re-chowns the dir as well, if the account already exists.
+The login captures the node's stable ID (`ipnstate` Status `Self.ID`, an
+opaque string such as `nEWB6iTQK611CNTRL`) and writes its SHA-256 (64 hex)
+into the generated config as `host_stable_id` (the daemon binds
+this ID into every statement; the daemon service is only registered once a
+valid, non-zeroed ID exists — plan flag, captured by `--login`, or read back
+from the existing config). Resuming the saved node identity on re-runs; no
+auth key is handled; the node still has to be approved in the tailnet admin
+console if it is pending. No secret is passed in argv or logged: the sign-in
+link is printed once on the operator's terminal.
+
+Service topology (both platforms): the daemon runs as root (LaunchDaemon /
+system system unit); the UI runs as the dedicated `tsapprove-ui` service
+account via a **LaunchDaemon with `UserName=`/`GroupName=`** on macOS — not a
+per-user LaunchAgent, because the service account is never GUI-logged-in and a
+`gui/<uid>` session domain does not exist for it — or a **system unit with
+`User=`/`Group=`** on Linux (not a user unit: same reason, plus no login
+session). Both services are registered by `--apply`, each gated: the daemon
+only once a valid `host_stable_id` exists (registering it with the zeroed ID
+would run it with that ID bound into every statement), the UI only once the
+tailnet node's persistent state exists in its state dir — a UI started without
+node state would begin an interactive Tailscale login invisibly, under the
+service manager, with no terminal to print the sign-in link (and, for the
+dedicated account, no session to complete it in). A skipped registration is
+stated in the output with the exact completing step.
+
+### First-approver bootstrap (once per host, over SSH)
+
+The console-enrollment ceremony of the previous section assumes someone is standing
+at the host. On a headless host the first approver instead bootstraps over SSH:
+
+1. An operator with OS-root access on the host runs
+   `sudo tsapproved bootstrap enroll` **inside their own SSH session** (with
+   the current single binary: `sudo tsapprove bootstrap enroll`) — or, in the
+   common case, no separate call is needed: a `tsapprove setup <short-name>
+   --apply` run that registered the daemon opens the same window itself as its
+   last step and prints the URL to the same terminal. The CLI calls
+   `bootstrap_begin` over the daemon's unix socket (root-only method) and prints the
+   URL **only to the invoking terminal's tty** — it is never written to a file or the
+   log. The URL is `https://<fqdn>/bootstrap#key=<raw-key>`; the raw key is 32 bytes
+   from `crypto/rand`, and the daemon stores only its SHA-256, never the key itself.
+   A socket that is not up yet (the service manager is still starting the daemon
+   setup just registered) is waited for briefly; an already-sealed bootstrap is
+   reported idempotently, as a message rather than an error.
+2. The window is **disabled by default** (there is nothing to enroll into until it is
+   explicitly opened), lasts **5 minutes**, and is **disabled for good after the first
+   successful enrollment**: completion writes a durable `bootstrap.sealed` marker in
+   the state dir, and `bootstrap_begin` is refused once a credential exists or the
+   seal is present — across restarts. Concurrency is safe: of parallel finishes,
+   exactly one registers durably; the losers are rejected.
+3. The operator opens the URL on the phone (over the tailnet — see the reachability
+   note below). The page's JS **erases the `#key=` fragment from the address bar
+   immediately** (`history.replaceState`); the key then lives only in the page's
+   memory, is never rendered, logged, or stored, and dies with the tab.
+4. The page posts the key to the UI, which relays `bootstrap_claim` to the daemon
+   over the local socket. The daemon proves the key against the stored hash and
+   **locks the window to the claiming connection's (WhoIs identity, stable device
+   ID) pair**; identity and device come from the tailnet peer, never from the body.
+   The daemon returns the WebAuthn registration options verbatim: exact per-host
+   `rp.id = <fqdn>`, `userVerification: "required"`.
+5. The phone creates the passkey; the page posts the attestation to the UI, which
+   relays `bootstrap_finish`. The daemon — not the UI — verifies the attestation
+   (`go-webauthn`, UV required), registers `{credential_id, public_key, sign_count,
+   aaguid, transports, label, bound_identity, bound_device, created_at}` bound to the
+   locked pair, seals the registry, and returns the verdict.
+
+**What the bootstrap key is and is not.** The key only *opens the window*; it is not
+an authentication factor and confers nothing after the ceremony. The enrolled
+credential is bound to the tailnet peer's identity and device pair exactly as console
+enrollment is — the admission gate of §2, the tailnet ACLs, and the pair check of S9
+all still apply. There is **no public fallback and no tailnet ACL bypass**: a phone
+that cannot reach the UI over the tailnet (denied peer, missing capability) cannot
+claim anything, key or not.
+
+**Who is trusted here.** Distinguish two actors: the *SSH operator* — whoever holds
+root on the host and can run `tsapproved bootstrap enroll` — and the *OS root
+daemon*, which holds the key hash and the state dir. The SSH operator is inside the
+trusted computing base by construction (root on the host can do anything anyway);
+the bootstrap flow gives them no additional power beyond choosing *who* becomes the
+first approver, which root could trivially obtain by other means. The guarantee the
+flow adds is for everyone *else*: without root, the window cannot be opened at all,
+the key cannot be learned from the daemon (only its hash is held), and the enrollment
+still binds to a verified tailnet pair rather than to whoever presents the URL.
+
+**Minimum reachability vs tsnet enrollment.** The bootstrap page is served by the
+UI's tsnet node at `<fqdn>:443` inside the tailnet; the only network requirement is
+that the operator's phone is an admitted tailnet node that can reach the UI host
+(this is the same reachability the approval pages need). This is distinct from
+*tsnet enrollment* — joining a new machine to the tailnet, which needs a Tailscale
+auth key or console approval and is out of scope here: no tailnet node is enrolled
+by this flow, no auth key is handled, and existing tailnet ACLs are neither read nor
+modified.
+
+**Evidence, as implemented.** The bootstrap flow is verified offline: synthetic
+registrations (virtual authenticator) through the real socket routes
+(`bootstrap_begin` → `bootstrap_claim` → `bootstrap_finish`), expiry, reuse after
+success, concurrent finishes, wrong keys, device-mismatch approvals, and the durable
+seal across restarts, all in `daemon/internal/daemon/bootstrap_test.go` and
+`daemon/internal/daemon/daemon_test.go`; the UI side (fragment-erasing page, pair
+forwarding, admission gate) in `ui/app/bootstrap_test.go`. **Not yet exercised live**:
+no real tailnet passkey ceremony has been run (no sudo, no live tailnet in this
+environment), and deployment changes are deferred until the build has been reviewed.
+
+### Approval
+
+1. Caller: `tsapprove sudo --reason "monthly patching" -- /usr/bin/apt-get upgrade -y` (shorthand: `tsapprove sudo -r "monthly patching" -- /usr/bin/apt-get upgrade -y`).
+   It sends argv, cwd, reason to `tsapproved` over the unix socket and blocks for the
+   result. The daemon rejects oversized requests, empty argv, and NUL bytes.
+2. `tsapproved` creates a pending record: `id`, `statement`, `challenge`,
+   `deadline = now + TTL` (default 300 s), and returns `id` and `statement_hash`.
+3. `tsapprove-ui` reads the pending list, renders `Render(statement)` at `/a/<id>`,
+   and (optionally) pushes a notification.
+4. Operator opens the page on the phone over the tailnet. The UI runs the admission
+   check of §2. The page fetches WebAuthn options for `id` (`allowCredentials` = the
+   credentials bound to that identity, with `challenge = SHA-256("tsapprove/challenge/v1\0" || statement)`),
+   and the phone prompts for Face ID.
+5. The UI posts the assertion to `tsapproved`. `go-webauthn` verifies the WebAuthn
+   cryptographic envelope (`clientDataJSON`, `origin`, `rpIdHash`, `UP`/`UV` flags,
+   signature, `sign_count`), and `tsapprove-core` (Dafny) decides the state
+   transition, enforcing in order:
+   - the pending record exists and is not expired, consumed, or denied;
+   - the credential id is registered, its `bound_identity` matches the identity
+     presented for this request, **and its `bound_device` matches the device the
+     approval was presented from** (`DeviceMismatch` otherwise);
+   - the verified assertion's challenge equals `SHA-256("tsapprove/challenge/v1\0" || statement)`;
+   - `now <= expires_at`.
+6. Atomically: mark consumed, append the audit entry, spawn
+   `exec.Command` (`execve(argv[0], argv, env)`) with `cwd`, output captured with size
+   caps, process group killed on timeout, exit code and truncated output recorded.
+7. Caller receives `{status, exit_code, stdout, stderr}`.
+
+Deny is a button on the same page: pending → denied, caller returns denied.
+
+### Timeouts and defaults
+
+Every path is fail-closed: unparseable assertion, missing credential, `WhoIs` error,
+expired record, full pending table, socket error — all reject, all log. A pending
+record that reaches its deadline becomes expired and can never execute; the daemon
+sweeps them on a timer so the state does not accumulate.
+
+---
+
+## 5. State machine
+
+The model, written in **Quint** (`spec/tsapprove.qnt`) and checked with **Apalache** /
+**TLC**:
+
+```
+state: pending  : id -> Pending | Denied | Consumed | Expired
+       consumed : Set[id]
+       now      : int
+       creds    : Set[credId]
+       policy   : Set[identity]
+       boundIdentity : credId -> identity
+       boundDevice   : credId -> device
+       bootstrapOpen : bool
+       sealed        : bool
+```
+
+Actions: `submit`, `authorize(peer)`, `approve(cred, assertion, device)`, `deny`,
+`expire`, `execute(id, cmd)`, `finish(id)`, `enroll(cred, identity, device, origin)`,
+`bootstrapBegin`, `bootstrapClaim`, `bootstrapEnroll(cred, identity, device)`.
+
+Safety invariants to check:
+
+- **S1** No execution without approval: `execute(id, _)` implies the record for `id`
+  was consumed by a valid `approve` for that `id`.
+- **S2** Binding: a challenge maps to exactly one statement; an approval for
+  challenge `c` cannot authorise a statement `s'` with `challenge(s') != c`.
+- **S3** Single use: `consumed` is a set; a given `id` is added once and never removed.
+- **S4** Expiry: no `execute` at `now > expires_at`.
+- **S5** Authority: `approve` only with a credential in `creds` whose bound identity
+  is admitted by `policy`.
+- **S6** Monotonicity: `consumed` only grows; the audit log only appends.
+- **S7** Enrollment: `enroll` only while a window is open and only from the console;
+  or via `bootstrapEnroll` only while the one-time bootstrap window is open.
+- **S8** Pair grant: every registered credential is bound to BOTH a legitimate
+  identity AND a legitimate device; no half-bound credential can exist.
+- **S9** Pair required: every successful approval was presented from exactly the
+  device the credential was enrolled from.
+- **S10** One-shot bootstrap: sealing implies a credential was registered, and the
+  bootstrap window can only exist while nothing is sealed — there is no path back to
+  an open bootstrap window after the first enrollment.
+- **L1** Liveness (under weak fairness on `expire`): every pending record eventually
+  leaves `pending`.
+
+Checked both via Quint's randomized/symbolic simulator and compiled to TLA+ for
+Apalache symbolic checking and TLC exhaustive checking on bounded parameters.
+
+---
+
+## 6. Surfaces
+
+**Unix socket** (`/run/tsapprove/control.sock`), newline-delimited JSON:
+
+| Method | Body | Returns |
+| --- | --- | --- |
+| `submit` | `{argv, cwd, reason}` | `{id, statement_hash, expires_at}` |
+| `submit_stream` | `{argv, cwd, reason}` | initial submission response, then serialized `{frame:"chunk", stream, data}` frames and one `{frame:"terminal", status, exit_code}` frame on the same connection; output sink is bound before the pending record is published |
+| `result` | `{id}` | `{status, exit_code, stdout, stderr}` |
+| `pending` | `{}` | `[ {id, statement, challenge, deadline} ]` |
+| `approve` | `{id, assertion, identity}` | `{ok}` / `{error}` |
+| `deny` | `{id, identity}` | `{ok}` |
+| `enroll_begin` | `{}` | `{url, expires_at}` (root only, console only) |
+| `bootstrap_begin` | `{}` | `{url, expires_at}` (root only; refused once sealed or a credential exists) |
+| `bootstrap_claim` | `{key, identity, device}` | `{publicKey: <registration options>}` |
+| `bootstrap_finish` | `{key, identity, device, credential}` | `{ok, cred_id}` / `{error}` |
+
+**HTTP** (`tsnet` tailnet only, TLS :443): `GET /a/<id>`, `POST /a/<id>/assert`,
+`POST /a/<id>/deny`, `GET /enroll`, `POST /enroll`, `GET /bootstrap`,
+`POST /bootstrap/claim`, `POST /bootstrap/finish`, static assets. No cookies, no
+sessions: the challenge in the statement is the only state that matters.
+
+**CLI** — one binary, `tsapprove`, privilege-separated by subcommand
+(SPEC.md §1, §6; implemented in `daemon/internal/cli`, `daemon/internal/setup`,
+`ui/app/serve.go`). Long options are documented and used in their
+`--kebab-case` spelling; the common ones carry a consistent single-dash
+one-letter short alias (`-c` `--config`, `-s` `--socket`, `-r` `--reason`,
+`-i` `--id`, `-w` `--wait`, `-d` `--cwd`). Every legacy single-dash long
+spelling (`-config`, `-socket`, …) stays accepted unchanged — existing
+scripts and service definitions keep working — and `--` still terminates
+flag parsing so the command argv reaches the executor verbatim:
+
+| Subcommand | Privilege | What it does |
+| --- | --- | --- |
+| `tsapprove daemon --config <file> [--service] [--dev]` | **root only** (real uid AND effective uid 0; a setuid-style half elevation is refused) | the approval daemon; `--service` additionally refuses to start unless launchd/systemd launched it, so a root shell copy cannot pose as the system service; `--dev` is the unprivileged staging seam for tests |
+| `tsapprove setup [--prefix <dir>] ... [--apply] [--login]` (root-install shape: `tsapprove setup <short-name> --apply` — positional NAME or `--name`, short only) | **root only** (except `--dev --prefix`, which stages into the prefix with no system changes) | idempotent provisioning: config.toml, socket/approver group, dedicated unprivileged UI service account, launchd/systemd service definitions; a short NAME derives everything from the Tailscale login (FQDN from the observed DNS name, stable ID into `host_stable_id`, first approver from the sign-in user; fail-closed on an unattributable identity — explicit `--fqdn`/`--host-stable-id`/`--policy-identities` remain overrides); `--login` (implicit with a short NAME) runs **first** (interactive Tailscale node registration as root into the persistent UI state dir, preserving node identity, and capturing the node's stable ID into the config's `host_stable_id`), then `--apply` performs the system operations through the platform adapter and re-hands the state dir to the UI account; both service registrations are gated (daemon: valid non-zeroed `host_stable_id`; UI: node state present); after a system `--apply` that registered the daemon, setup opens the first-approver bootstrap window itself and prints the five-minute URL (same `bootstrap_begin` path as `bootstrap enroll`; a not-yet-up socket is waited for briefly, an already-sealed window is an idempotent message); service definitions are generated inside the binary — no loose operator-writable payloads |
+| `tsapprove sudo [--reason <text>] [-r] -- <argv...>` | **non-root only** (refused with uid 0) | uses `submit_stream` on one authenticated socket connection, writes live command output to the matching stream without status chatter, and returns the command's exit status. stdin and TTY are not forwarded; `result --wait` remains the independent captured-output interface. |
+| `tsapprove ui (tsapprove-ui flags)` | **non-root only** (refused with uid 0) | the tailnet approval page (same wiring as the deprecated `tsapprove-ui`); `--setup` runs the SSH-interactive node registration first |
+| `tsapprove submit / result / pending / ping / audit / bootstrap / config` | client verbs | the old `tsapproved` client verbs unchanged (now also with the short aliases: `-s` socket, `-r` reason, `-i` id, `-w` wait, `-d` cwd, `-c` config); `pending` and the approve verbs stay approver-gated at the socket (§6 table above) |
+
+The daemon never executes anything on its own authority; `sudo` is the
+submission interface and cannot write files as root — it only talks to the
+socket, and every capability it gets is an approval statement.
+
+The deprecated binaries `tsapproved` (daemon + client verbs) and
+`tsapprove-ui` (UI) remain as thin shims over the same shared
+`internal/cli` / `ui/app` code so existing service definitions keep working;
+they will be removed once the installed service definitions point at the
+single binary.
+
+---
+
+## 7. Verification obligations
+
+Each property names the tool that discharges it and the artifact that holds it.
+
+| # | Property | Tool | Artifact |
+| --- | --- | --- | --- |
+| P1 | `Encode` is injective; `Decode(Encode(s)) == Some(s)`; `Decode` rejects malformed and non-canonical input | Dafny | `core/Statement.dfy` |
+| P2 | `Decide` returns `Execute` only when the approval is valid, unexpired, unused, bound to this statement, and from an admitted credential presenting its enrolled (identity, device) pair | Dafny | `core/State.dfy` |
+| P3 | `Authorize(peer, policy)` is a total function of its inputs; denial is the default | Dafny | `core/Policy.dfy` |
+| P4 | `consumed` is monotone; `Consume` is idempotent on already-consumed ids | Dafny | `core/State.dfy` |
+| P5 | Protocol invariants S1–S10 and liveness L1 | Quint + Apalache/TLC | `spec/tsapprove.qnt` |
+| P6 | Implementation traces are behaviours of the model | Apalache trace validation | `spec/trace/`, daemon NDJSON event log |
+| P7 | Concurrency & race freedom in the Go pending store and sockets | `go test -race` + fuzzing (`go test -fuzz`) | `daemon/*_test.go` |
+
+Notes on the split:
+
+- **Dafny → Go for P1–P4** because these are pure, synchronous, unbounded-input
+  functions over algebraic datatypes and byte sequences with no I/O — Dafny's sweet
+  spot, and compiling to Go (`dafny build --target:go`) means **zero FFI** and a
+  single Go workspace.
+- **Quint + Apalache/TLC for P5–P6** because the interesting failures are protocol
+  failures (two assertions racing, an expiry crossing a spawn, a mutation between
+  challenge issue and verification), and Quint is readable enough to review before any
+  Go code is written. Trace validation (Apalache) keeps the Go daemon honest against
+  the Quint model.
+- **Go fuzzing (`go test -fuzz`) + `-race`** for P7, covering the JSON unix-socket
+  parser, statement decoder boundary, and concurrent pending-store access.
+
+The proofs live in the repo, run in CI (`dafny verify`, `quint verify` / `apalache`,
+`go test -race`), and fail the build. A proof that is not in CI is a comment.
+
+---
+
+## 8. Storage
+
+| Path | Mode | Contents |
+| --- | --- | --- |
+| `/etc/tsapprove/config.toml` | 0600 root | fqdn, rp_id, origin, policy, TTL, limits, device allowlist |
+| `/var/lib/tsapprove/creds.json` | 0600 root | credential registry |
+| `/var/lib/tsapprove/audit.log` | 0600 root | hash-chained NDJSON |
+| `/run/tsapprove/control.sock` | 0660 root:tsapprove | the socket |
+| UI state dir | 0700 operator | `tsnet` node state, cert cache |
+
+Audit entries: `{ts, event, id, statement_hash, argv, cwd, reason, identity, cred_id,
+decision, exit_code, prev_hash, hash}` with
+`hash = SHA-256(prev_hash || canonical_json(entry))`. `tsapproved audit verify`
+recomputes the chain and re-verifies every stored assertion against the recomputed
+challenge — the offline check from §3, runnable on the machine itself.
+
+---
+
+## 9. Defaults
+
+- No registered credentials → nothing can be approved; enrollment is console-only.
+- One passkey scope per host (`rp_id = <host>.<tailnet>.ts.net`).
+- TTL 300 s, pending table capped (e.g. 32), output capped (e.g. 64 KiB each stream),
+  execution timeout 300 s, process group killed on timeout.
+- A statement names argv, never a shell. If shell semantics are wanted the caller asks
+  for `/bin/sh -c <script>` explicitly, and the operator sees exactly that.
+- Unknown fields in the unix-socket JSON are rejected (`DisallowUnknownFields`), not
+  ignored.
+
+---
+
+## 10. Residual risks, named
+
+1. **UI deception.** The authenticator shows the RP ID and the origin, not the
+   command. A compromised `tsapprove-ui` can display a benign command while the
+   statement says something else; the operator's Face ID approves the real statement.
+   The challenge binding stops substitution *after* the fact, not a lie *on screen*.
+   Mitigations: the page is a thin renderer of daemon-supplied bytes; the statement
+   hash is shown on both the page and the caller's terminal; a native phone app that
+   renders the statement is the real fix and is out of scope for v1.
+2. **Trusted hardware and compiler.** No proof says anything about the CPU, the
+   kernel, the Go runtime, or the Dafny-to-Go code generator. Dafny proves the `.dfy`
+   source; compilation to Go is in the TCB.
+3. **Tailscale as an oracle.** We trust `WhoIs`. If the control plane lies about a
+   node's identity, the reachability filter is wrong — the passkey registry still is
+   not.
+4. **The operator's judgement.** Verification says the approved command is the
+   executed command. It says nothing about whether the command was a good idea.

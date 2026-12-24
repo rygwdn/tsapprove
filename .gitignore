@@ -1,0 +1,10 @@
+# build output
+core/gen/
+*.test
+.DS_Store
+
+# generated Dafny core (daemon/run.sh)
+daemon/internal/coregen/
+
+# apalache trace-check scratch
+_apalache-out/

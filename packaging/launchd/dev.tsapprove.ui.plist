@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<!--
+  dev.tsapprove.ui — the unprivileged tailnet approval UI (launchd
+  LaunchDaemon), same binary as the daemon; launchd drops to UserName/
+  GroupName before exec, so the `ui` subcommand runs as the dedicated
+  tsapprove-ui service account and only renders the daemon's socket — it
+  cannot execute anything. A per-user LaunchAgent would never work here: the
+  dedicated service account is never GUI-logged-in, so a gui/<uid> session
+  domain does not exist for it.
+
+  `tsapprove setup` generates this plist (from the reviewed template inside
+  the binary, with the operator's real paths) and registers it for real with
+  `setup --apply` (root) — but ONLY once the tailnet node's persistent state
+  exists in the UI state dir (`tsapprove setup --login` first): a UI started
+  without node state would begin an interactive Tailscale login invisibly,
+  under launchd, with no terminal to print its sign-in link. This checked-in
+  copy is the manual-install fallback:
+
+    sudo cp /usr/local/share/tsapprove/launchd/dev.tsapprove.ui.plist /Library/LaunchDaemons/
+    sudo launchctl bootstrap system /Library/LaunchDaemons/dev.tsapprove.ui.plist
+-->
+<dict>
+  <key>Label</key>
+  <string>dev.tsapprove.ui</string>
+  <key>UserName</key>
+  <string>tsapprove-ui</string>
+  <key>GroupName</key>
+  <string>tsapprove</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/bin/tsapprove</string>
+    <string>ui</string>
+    <string>-socket</string>
+    <string>/var/run/tsapprove/control.sock</string>
+    <string>-fqdn</string>
+    <string>approve.REPLACE-TAILNET.ts.net</string>
+    <string>-state-dir</string>
+    <string>/var/lib/tsapprove-ui</string>
+    <string>-policy-identities</string>
+    <string>you@example.com</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/><!-- registered only after node state exists (setup --login first) -->
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+  <key>ProcessType</key>
+  <string>Background</string>
+  <key>Umask</key>
+  <integer>23</integer><!-- 0027 -->
+</dict>
+</plist>

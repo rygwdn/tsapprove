@@ -1,0 +1,51 @@
+# tsapprove ui — the unprivileged tailnet approval UI (systemd system unit).
+# Same binary as the daemon; systemd drops to User=/Group= before exec, so
+# the `ui` subcommand runs as the dedicated tsapprove-ui service account and
+# only renders the daemon's socket. It is a system unit (not a user unit) to
+# match the macOS topology: one `tsapprove setup --apply` provisions and
+# registers both services on both platforms.
+#
+# `tsapprove setup` generates this unit (from the reviewed template inside
+# the binary, with the operator's real paths) and registers it for real with
+# `setup --apply` (root) — but ONLY once the tailnet node's persistent state
+# exists in the UI state dir (`tsapprove setup --login` first): a UI started
+# without node state would begin an interactive Tailscale login invisibly,
+# under systemd, with no terminal to print its sign-in link. This checked-in
+# copy is the manual-install fallback:
+#
+#   sudo cp /usr/local/lib/systemd/system/tsapprove-ui.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now tsapprove-ui
+
+[Unit]
+Description=tsapprove tailnet approval UI
+Documentation=file:///usr/local/share/doc/tsapprove/SPEC.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=tsapprove-ui
+Group=tsapprove
+ExecStart=/usr/local/bin/tsapprove ui -socket /run/tsapprove/control.sock -fqdn %H -state-dir /var/lib/tsapprove-ui
+Restart=on-failure
+RestartSec=5s
+
+# Unprivileged by design; keep it that way.
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/var/lib/tsapprove-ui
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+UMask=0027
+
+[Install]
+WantedBy=multi-user.target

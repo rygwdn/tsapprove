@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>tsapprove — approval {{.ID}}</title>
+<link rel="stylesheet" href="/static/style.css">
+<script src="/static/handoff.js" defer></script>
+<script src="/static/app.js" defer data-id="{{.ID}}"></script>
+</head>
+<body>
+<main>
+  <h1>Root approval request</h1>
+  <section class="meta" aria-label="Request details">
+    <p><span class="k">host</span> <strong>{{.Hostname}}</strong></p>
+    <p><span class="k">requested by</span> {{.Requester}}</p>
+    <p><span class="k">issued</span> <time datetime="{{.Issued.DateTime}}">{{.Issued.Relative}}</time> <span class="absolute">({{.Issued.Absolute}})</span></p>
+    <p><span class="k">expires</span> <time datetime="{{.Expires.DateTime}}">{{.Expires.Relative}}</time> <span class="absolute">({{.Expires.Absolute}})</span></p>
+    <p><span class="k">approval id</span> <code class="id">{{.ID}}</code></p>
+    <p><span class="k">statement hash</span> <code class="hash">{{.Challenge}}</code></p>
+  </section>
+
+  <section class="statement">
+    <h2>The command to run</h2>
+    {{if .Command}}
+    <pre class="rendered command">{{range $i, $arg := .Command}}{{if $i}} {{end}}{{if $arg.Executable}}<strong>{{$arg.Text}}</strong>{{else}}{{$arg.Text}}{{end}}{{end}}</pre>
+    {{else}}
+    {{/* Legacy pending records only have the daemon's canonical rendered text. */}}
+    <pre class="rendered">{{.Rendered}}</pre>
+    {{end}}
+    {{if .Cwd}}
+    <h2>The working directory</h2>
+    <pre class="rendered">{{.Cwd}}</pre>
+    {{end}}
+    {{if .Env}}
+    <h2>Environment</h2>
+    <dl class="env">
+      {{range .Env}}<div><dt><code>{{.Name}}</code></dt><dd><code>{{.Value}}</code></dd></div>{{end}}
+    </dl>
+    {{end}}
+    {{if .Reason}}
+    <h2>Reason</h2>
+    <p class="reason">{{.Reason}}</p>
+    {{end}}
+  </section>
+
+  <section class="actions">
+    <button id="approve" type="button">Approve with passkey</button>
+    <form method="post" action="/a/{{.ID}}/deny">
+      <button id="deny" type="submit" class="danger">Deny</button>
+    </form>
+  </section>
+
+  <p id="status" role="status" aria-live="polite"></p>
+
+  <section class="note">
+    <p>The statement hash above must match the one shown by
+    <code>tsapprove</code> in the terminal that submitted the command.</p>
+  </section>
+</main>
+</body>
+</html>

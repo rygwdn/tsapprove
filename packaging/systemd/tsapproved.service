@@ -1,0 +1,46 @@
+# tsapprove daemon — the root approval daemon (systemd).
+#
+# `tsapprove setup` generates this unit (from the reviewed template inside
+# the binary, with the operator's real paths); this checked-in copy is the
+# manual-install fallback at the default prefix. Register for real
+# (deliberate, operator run, requires sudo — NOT done by install.sh):
+#
+#   sudo cp /usr/local/lib/systemd/system/tsapproved.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now tsapproved
+#
+# Root, unix socket only, no network listener (SPEC §1). -service refuses to
+# start unless systemd launched the process ($INVOCATION_ID present), so a
+# root shell copy cannot pose as the system service.
+
+[Unit]
+Description=tsapprove approval daemon
+Documentation=file:///usr/local/share/doc/tsapprove/SPEC.md
+After=local-fs.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/tsapprove daemon -service -config /etc/tsapprove/config.toml
+Restart=on-failure
+RestartSec=5s
+
+# The daemon is root by design (it executes approved commands as root); these
+# lines bound the rest of the exposure instead of dropping privileges.
+NoNewPrivileges=no
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadOnlyPaths=/usr/local/bin /etc/tsapprove
+ReadWritePaths=/var/lib/tsapprove /run/tsapprove /var/log
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_LOCAL
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+UMask=0027
+
+[Install]
+WantedBy=multi-user.target

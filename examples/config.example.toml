@@ -1,0 +1,44 @@
+# tsapprove example configuration (daemon).
+#
+# Copy to /etc/tsapprove/config.toml (root, 0600) and fill in every value.
+# The daemon refuses unknown keys, so a typo here is a startup error, never a
+# silently ignored setting.  @PREFIX@ / @UI_FQDN@ are substituted by
+# packaging/install.sh when staging.
+
+[daemon]
+socket = "@PREFIX@/var/run/tsapprove/control.sock"
+state_dir = "@PREFIX@/var/lib/tsapprove"
+audit_log = "@PREFIX@/var/lib/tsapprove/audit.log"
+creds_file = "@PREFIX@/var/lib/tsapprove/creds.json"
+# trace_file = "@PREFIX@/var/lib/tsapprove/trace.ndjson"
+
+# This host's tailnet node stable ID (32 bytes, 64 hex characters).  It is
+# bound into every approval statement, so it must be THIS host's ID, taken
+# from the tailnet admin console — never copied from another host.
+host_stable_id = "0000000000000000000000000000000000000000000000000000000000000000"
+
+# Groups (numeric GIDs): the socket is owned by socket_gid (0660), and members
+# of approver_gid may approve/deny over the socket.  Root always passes.
+socket_gid = 20
+approver_gid = 20
+
+ttl_seconds = 300
+exec_timeout_seconds = 300
+max_pending = 32
+max_request_bytes = 1048576
+max_output_bytes = 65536
+
+[webauthn]
+# rp_id is exactly this host's *.ts.net name; origin is https:// + rp_id.
+# Passkeys are bound per host — never share an rp_id across hosts.
+rp_id = "@UI_FQDN@"
+origin = "https://@UI_FQDN@"
+rp_display_name = "tsapprove"
+
+[policy]
+# Deny by default: only listed identities (tailnet login names) are admitted
+# as approvers.  tags/devices are optional additional admission paths.
+required_role = "approver"
+identities = ["you@example.com"]
+tags = []
+devices = []

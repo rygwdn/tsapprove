@@ -1,0 +1,465 @@
+package daemon
+
+import (
+	"bufio"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"tsapprove/internal/core"
+)
+
+// Config is the daemon's local policy and limits (SPEC.md §8, §9).  It is
+// loaded from a strict TOML subset (see LoadConfig): unknown keys are errors,
+// not silently ignored.
+type Config struct {
+	SocketPath   string
+	StateDir     string
+	AuditPath    string
+	CredsPath    string
+	TracePath    string
+	HostStableID []byte // 32 bytes, this host's tailnet node stable id
+
+	TTL             time.Duration
+	MaxPending      int
+	MaxRequestBytes int
+	MaxOutputBytes  int
+	ExecTimeout     time.Duration
+	SweepInterval   time.Duration
+
+	SocketGID   uint32 // group that owns the socket (root:tsapprove 0660)
+	ApproverGID uint32 // group allowed to approve/deny over the socket
+
+	RPID          string
+	Origin        string
+	RPDisplayName string
+
+	Policy core.Policy
+}
+
+// DefaultConfig fills the non-security-critical defaults of SPEC.md §9.
+func DefaultConfig() Config {
+	return Config{
+		TTL:             300 * time.Second,
+		MaxPending:      32,
+		MaxRequestBytes: 1 << 20,
+		MaxOutputBytes:  64 << 10,
+		ExecTimeout:     300 * time.Second,
+		SweepInterval:   time.Second,
+		RPDisplayName:   "tsapprove",
+	}
+}
+
+// LoadConfig reads the TOML subset described in the README.  Every key must be
+// known; a typo is a startup error, never a silently-ignored setting.
+func LoadConfig(path string) (Config, error) {
+	cfg := DefaultConfig()
+	fi, err := os.Stat(path)
+	if err != nil {
+		return cfg, err
+	}
+	if err := checkPrivateFile(path, fi, os.Geteuid()); err != nil {
+		return cfg, err
+	}
+	kv, err := parseTOMLFile(path)
+	if err != nil {
+		return cfg, err
+	}
+
+	str := func(key string, dst *string) error {
+		v, ok := kv[key]
+		if !ok {
+			return nil
+		}
+		s, ok := v.(string)
+		if !ok {
+			return fmt.Errorf("config: %s must be a string", key)
+		}
+		*dst = s
+		delete(kv, key)
+		return nil
+	}
+	integer := func(key string, dst *int) error {
+		v, ok := kv[key]
+		if !ok {
+			return nil
+		}
+		n, ok := v.(int64)
+		if !ok {
+			return fmt.Errorf("config: %s must be an integer", key)
+		}
+		*dst = int(n)
+		delete(kv, key)
+		return nil
+	}
+	u32 := func(key string, dst *uint32) error {
+		v, ok := kv[key]
+		if !ok {
+			return nil
+		}
+		n, ok := v.(int64)
+		if !ok || n < 0 || n > 0xffffffff {
+			return fmt.Errorf("config: %s must be a uint32", key)
+		}
+		*dst = uint32(n)
+		delete(kv, key)
+		return nil
+	}
+	seconds := func(key string, dst *time.Duration) error {
+		v, ok := kv[key]
+		if !ok {
+			return nil
+		}
+		n, ok := v.(int64)
+		if !ok || n <= 0 {
+			return fmt.Errorf("config: %s must be a positive integer of seconds", key)
+		}
+		*dst = time.Duration(n) * time.Second
+		delete(kv, key)
+		return nil
+	}
+	list := func(key string, dst *[]string) error {
+		v, ok := kv[key]
+		if !ok {
+			return nil
+		}
+		xs, ok := v.([]string)
+		if !ok {
+			return fmt.Errorf("config: %s must be an array of strings", key)
+		}
+		*dst = xs
+		delete(kv, key)
+		return nil
+	}
+
+	for _, f := range []struct {
+		key string
+		dst *string
+	}{
+		{"daemon.socket", &cfg.SocketPath},
+		{"daemon.state_dir", &cfg.StateDir},
+		{"daemon.audit_log", &cfg.AuditPath},
+		{"daemon.creds_file", &cfg.CredsPath},
+		{"daemon.trace_file", &cfg.TracePath},
+		{"webauthn.rp_id", &cfg.RPID},
+		{"webauthn.origin", &cfg.Origin},
+		{"webauthn.rp_display_name", &cfg.RPDisplayName},
+		{"policy.required_role", &cfg.Policy.RequiredRole},
+	} {
+		if err := str(f.key, f.dst); err != nil {
+			return cfg, err
+		}
+	}
+	for _, f := range []struct {
+		key string
+		dst *int
+	}{
+		{"daemon.max_pending", &cfg.MaxPending},
+		{"daemon.max_request_bytes", &cfg.MaxRequestBytes},
+		{"daemon.max_output_bytes", &cfg.MaxOutputBytes},
+	} {
+		if err := integer(f.key, f.dst); err != nil {
+			return cfg, err
+		}
+	}
+	for _, f := range []struct {
+		key string
+		dst *uint32
+	}{
+		{"daemon.socket_gid", &cfg.SocketGID},
+		{"daemon.approver_gid", &cfg.ApproverGID},
+	} {
+		if err := u32(f.key, f.dst); err != nil {
+			return cfg, err
+		}
+	}
+	for _, f := range []struct {
+		key string
+		dst *time.Duration
+	}{
+		{"daemon.ttl_seconds", &cfg.TTL},
+		{"daemon.exec_timeout_seconds", &cfg.ExecTimeout},
+		{"daemon.sweep_interval_seconds", &cfg.SweepInterval},
+	} {
+		if err := seconds(f.key, f.dst); err != nil {
+			return cfg, err
+		}
+	}
+	for _, f := range []struct {
+		key string
+		dst *[]string
+	}{
+		{"policy.identities", &cfg.Policy.Identities},
+		{"policy.tags", &cfg.Policy.Tags},
+		{"policy.devices", &cfg.Policy.Devices},
+	} {
+		if err := list(f.key, f.dst); err != nil {
+			return cfg, err
+		}
+	}
+
+	if v, ok := kv["daemon.host_stable_id"]; ok {
+		s, ok := v.(string)
+		if !ok {
+			return cfg, errors.New("config: daemon.host_stable_id must be a hex string")
+		}
+		b, err := hex.DecodeString(s)
+		if err != nil || len(b) != 32 {
+			return cfg, errors.New("config: daemon.host_stable_id must be 64 hex characters (32 bytes)")
+		}
+		cfg.HostStableID = b
+		delete(kv, "daemon.host_stable_id")
+	}
+
+	if len(kv) > 0 {
+		var unknown []string
+		for k := range kv {
+			unknown = append(unknown, k)
+		}
+		return cfg, fmt.Errorf("config: unknown keys: %s", strings.Join(sorted(unknown), ", "))
+	}
+	if err := cfg.Validate(); err != nil {
+		return cfg, err
+	}
+	return cfg, nil
+}
+
+// checkPrivateFile refuses a policy or secret file that group or other can
+// read when the daemon runs as root.  The config names the RP, the admission
+// policy and the socket's trusted GIDs; the credential registry holds public
+// keys and the identities they are bound to.  Both are 0600 root by SPEC §8.
+// The check is skipped for unprivileged runs (tests, developer tools), where
+// the file cannot protect a root execution anyway.
+func checkPrivateFile(path string, fi os.FileInfo, euid int) error {
+	if euid != 0 {
+		return nil
+	}
+	if perm := fi.Mode().Perm(); perm&0o077 != 0 {
+		return fmt.Errorf("refusing %s: accessible by group/other (%04o); want 0600", path, perm)
+	}
+	return nil
+}
+
+// Validate checks the invariants the daemon relies on.
+func (c Config) Validate() error {
+	if c.SocketPath == "" {
+		return errors.New("config: daemon.socket is required")
+	}
+	if !filepath.IsAbs(c.SocketPath) {
+		return errors.New("config: daemon.socket must be absolute")
+	}
+	if c.StateDir == "" {
+		return errors.New("config: daemon.state_dir is required")
+	}
+	if !filepath.IsAbs(c.StateDir) {
+		return errors.New("config: daemon.state_dir must be absolute")
+	}
+	if len(c.HostStableID) != 32 {
+		return errors.New("config: daemon.host_stable_id is required (32 bytes)")
+	}
+	if c.RPID == "" || c.Origin == "" {
+		return errors.New("config: webauthn.rp_id and webauthn.origin are required")
+	}
+	if c.Policy.RequiredRole == "" {
+		return errors.New("config: policy.required_role is required")
+	}
+	if c.TTL <= 0 || c.ExecTimeout <= 0 || c.SweepInterval <= 0 {
+		return errors.New("config: ttl, exec timeout and sweep interval must be positive")
+	}
+	if c.MaxPending <= 0 || c.MaxRequestBytes < 1024 || c.MaxOutputBytes <= 0 {
+		return errors.New("config: limits must be positive")
+	}
+	return nil
+}
+
+// ---------------------------------------------------------------- TOML subset
+
+// parseTOMLFile parses the small TOML subset the config uses: sections,
+// `key = value` with strings, integers, booleans and arrays of strings, `#`
+// comments.  Anything else is an error.
+func parseTOMLFile(path string) (map[string]any, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	out := map[string]any{}
+	section := ""
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 64<<10), 1<<20)
+	lineNo := 0
+	for sc.Scan() {
+		lineNo++
+		line := strings.TrimSpace(stripComment(sc.Text()))
+		if line == "" {
+			continue
+		}
+		if strings.HasPrefix(line, "[") {
+			if !strings.HasSuffix(line, "]") || strings.Contains(line, "=") {
+				return nil, fmt.Errorf("%s:%d: malformed section header", path, lineNo)
+			}
+			section = strings.TrimSpace(line[1 : len(line)-1])
+			if section == "" || strings.ContainsAny(section, "[]") {
+				return nil, fmt.Errorf("%s:%d: malformed section name", path, lineNo)
+			}
+			continue
+		}
+		eq := strings.IndexByte(line, '=')
+		if eq < 0 {
+			return nil, fmt.Errorf("%s:%d: expected key = value", path, lineNo)
+		}
+		key := strings.TrimSpace(line[:eq])
+		if key == "" || strings.ContainsAny(key, " .[]\"") {
+			return nil, fmt.Errorf("%s:%d: malformed key %q", path, lineNo, key)
+		}
+		v, err := parseTOMLValue(strings.TrimSpace(line[eq+1:]))
+		if err != nil {
+			return nil, fmt.Errorf("%s:%d: %w", path, lineNo, err)
+		}
+		full := key
+		if section != "" {
+			full = section + "." + key
+		}
+		if _, dup := out[full]; dup {
+			return nil, fmt.Errorf("%s:%d: duplicate key %q", path, lineNo, full)
+		}
+		out[full] = v
+	}
+	if err := sc.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func stripComment(s string) string {
+	inStr := false
+	esc := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if inStr {
+			if esc {
+				esc = false
+			} else if c == '\\' {
+				esc = true
+			} else if c == '"' {
+				inStr = false
+			}
+			continue
+		}
+		if c == '"' {
+			inStr = true
+		} else if c == '#' {
+			return s[:i]
+		}
+	}
+	return s
+}
+
+func parseTOMLValue(s string) (any, error) {
+	switch {
+	case s == "true":
+		return true, nil
+	case s == "false":
+		return false, nil
+	case strings.HasPrefix(s, "\""):
+		return parseTOMLString(s)
+	case strings.HasPrefix(s, "["):
+		if !strings.HasSuffix(s, "]") {
+			return nil, errors.New("unterminated array")
+		}
+		inner := strings.TrimSpace(s[1 : len(s)-1])
+		if inner == "" {
+			return []string{}, nil
+		}
+		var out []string
+		for _, part := range splitTopLevel(inner) {
+			v, err := parseTOMLString(strings.TrimSpace(part))
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, v)
+		}
+		return out, nil
+	default:
+		n, err := strconv.ParseInt(s, 10, 64)
+		if err != nil {
+			return nil, fmt.Errorf("unsupported TOML value %q", s)
+		}
+		return n, nil
+	}
+}
+
+// splitTopLevel splits an array body on commas outside string literals.
+func splitTopLevel(s string) []string {
+	var parts []string
+	inStr, esc, start := false, false, 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if inStr {
+			if esc {
+				esc = false
+			} else if c == '\\' {
+				esc = true
+			} else if c == '"' {
+				inStr = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inStr = true
+		case ',':
+			parts = append(parts, s[start:i])
+			start = i + 1
+		}
+	}
+	parts = append(parts, s[start:])
+	return parts
+}
+
+func parseTOMLString(s string) (string, error) {
+	if len(s) < 2 || s[0] != '"' || s[len(s)-1] != '"' {
+		return "", fmt.Errorf("expected a quoted string, got %q", s)
+	}
+	var b strings.Builder
+	for i := 1; i < len(s)-1; i++ {
+		c := s[i]
+		if c != '\\' {
+			b.WriteByte(c)
+			continue
+		}
+		i++
+		if i >= len(s)-1 {
+			return "", errors.New("dangling escape in string")
+		}
+		switch s[i] {
+		case '"':
+			b.WriteByte('"')
+		case '\\':
+			b.WriteByte('\\')
+		case 'n':
+			b.WriteByte('\n')
+		case 't':
+			b.WriteByte('\t')
+		default:
+			return "", fmt.Errorf("unsupported escape \\%c", s[i])
+		}
+	}
+	return b.String(), nil
+}
+
+func sorted(xs []string) []string {
+	out := append([]string(nil), xs...)
+	for i := 1; i < len(out); i++ {
+		for j := i; j > 0 && out[j] < out[j-1]; j-- {
+			out[j], out[j-1] = out[j-1], out[j]
+		}
+	}
+	return out
+}

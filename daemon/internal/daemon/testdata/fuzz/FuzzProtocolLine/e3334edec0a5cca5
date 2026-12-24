@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("{\"00aaaaaaa\":\"0000000\",\"id\":\"00\",\"a00000\xb8\xb8\":\"0\",\"assertion\":\"00\"}")

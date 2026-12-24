@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("{\"IIthod\":\"submit\",\"argv\":[\"/bin/echo\"],\"cwd\":\"/tmp\"}")

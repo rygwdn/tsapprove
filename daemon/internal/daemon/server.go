@@ -1,0 +1,1036 @@
+package daemon
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+
+	"github.com/go-webauthn/webauthn/webauthn"
+	"tsapprove/internal/core"
+)
+
+// Server owns the unix socket, the enrollment window, and dispatch.
+type Server struct {
+	cfg   Config
+	store *Store
+	wa    *WebAuthn
+	audit *Auditor
+	trace *Trace
+	clock func() time.Time
+	peer  func(*net.UnixConn) (PeerCred, error)
+
+	enrollMu    sync.Mutex
+	enrollments map[string]*enrollSession
+	bootstrap   *bootstrapSession
+
+	ln     net.Listener
+	wg     sync.WaitGroup
+	closed chan struct{}
+	once   sync.Once
+}
+
+type enrollSession struct {
+	identity string
+	label    string
+	session  *webauthn.SessionData
+	expires  time.Time
+}
+
+// bootstrapSession is the one live first-approver bootstrap window.  The raw
+// key is never stored: only its SHA-256, so neither a memory read nor the
+// trace can recover the URL key.  A window is created by bootstrap_begin
+// (root over the local socket), claimed by exactly one admitted peer
+// connection, and consumed by bootstrap_finish or the TTL, whichever comes
+// first.
+type bootstrapSession struct {
+	keyHash  [32]byte
+	identity string
+	device   string
+	session  *webauthn.SessionData
+	expires  time.Time
+	claimed  bool
+}
+
+// bootstrapWindow is the lifetime of a bootstrap URL/key.  It is short on
+// purpose: the operator prints it over SSH and opens it on the phone within
+// minutes.  It is not configurable: a long-lived first-approver window is
+// worse than a slightly annoying re-run.
+const bootstrapWindow = 5 * time.Minute
+
+// bootstrapKeySize is the entropy of the URL key: crypto/rand, opaque,
+// base64url-encoded into the #key= fragment.
+const bootstrapKeySize = 32
+
+func NewServer(cfg Config, store *Store, wa *WebAuthn, audit *Auditor, trace *Trace, clock func() time.Time) *Server {
+	if clock == nil {
+		clock = time.Now
+	}
+	return &Server{
+		cfg: cfg, store: store, wa: wa, audit: audit, trace: trace, clock: clock,
+		peer:        peerCredentials,
+		enrollments: map[string]*enrollSession{},
+		closed:      make(chan struct{}),
+	}
+}
+
+// Listen binds the socket with mode 0660.  When running as root it is owned by
+// root:SocketGID; unprivileged runs keep the caller's ownership (tests).
+func (s *Server) Listen() error {
+	dir := filepath.Dir(s.cfg.SocketPath)
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		return err
+	}
+	if os.Geteuid() == 0 {
+		// The unprivileged UI runs as a member of SocketGID and must traverse
+		// this directory to reach the 0660 socket: root:SocketGID 0750, never
+		// group-writable, so no member can unlink or replace the socket.
+		if err := os.Chown(dir, 0, int(s.cfg.SocketGID)); err != nil {
+			return fmt.Errorf("chown socket directory %s: %w", dir, err)
+		}
+		if err := os.Chmod(dir, 0o750); err != nil {
+			return fmt.Errorf("chmod socket directory %s: %w", dir, err)
+		}
+	}
+	if err := checkSocketDir(dir); err != nil {
+		return err
+	}
+	if fi, err := os.Lstat(s.cfg.SocketPath); err == nil {
+		if fi.Mode()&os.ModeSocket == 0 {
+			return fmt.Errorf("socket path %s exists and is not a socket (%s); refusing to replace it",
+				s.cfg.SocketPath, fi.Mode().Type())
+		}
+		// Refuse to steal a live socket; remove a stale one.
+		c, derr := net.DialTimeout("unix", s.cfg.SocketPath, 250*time.Millisecond)
+		if derr == nil {
+			c.Close()
+			return fmt.Errorf("socket %s is already in use", s.cfg.SocketPath)
+		}
+		if err := os.Remove(s.cfg.SocketPath); err != nil {
+			return err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	ln, err := net.Listen("unix", s.cfg.SocketPath)
+	if err != nil {
+		return err
+	}
+	if err := os.Chmod(s.cfg.SocketPath, 0o660); err != nil {
+		ln.Close()
+		return err
+	}
+	if os.Geteuid() == 0 {
+		if err := os.Chown(s.cfg.SocketPath, 0, int(s.cfg.SocketGID)); err != nil {
+			ln.Close()
+			return err
+		}
+	}
+	s.ln = ln
+	return nil
+}
+
+// Serve accepts connections until Close.
+func (s *Server) Serve(ctx context.Context) error {
+	if s.ln == nil {
+		if err := s.Listen(); err != nil {
+			return err
+		}
+	}
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		s.sweepLoop(ctx)
+	}()
+	for {
+		conn, err := s.ln.Accept()
+		if err != nil {
+			select {
+			case <-s.closed:
+				return nil
+			default:
+				return err
+			}
+		}
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			s.handleConn(conn.(*net.UnixConn))
+		}()
+	}
+}
+
+// Close stops accepting, removes the socket, and waits for handlers.
+func (s *Server) Close() error {
+	var err error
+	s.once.Do(func() {
+		close(s.closed)
+		if s.ln != nil {
+			err = s.ln.Close()
+			_ = os.Remove(s.cfg.SocketPath)
+		}
+		s.wg.Wait()
+	})
+	return err
+}
+
+func (s *Server) sweepLoop(ctx context.Context) {
+	t := time.NewTicker(s.cfg.SweepInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-s.closed:
+			return
+		case <-t.C:
+			s.store.ExpireSweep()
+		}
+	}
+}
+
+// handleConn serves newline-delimited requests on one connection.
+func (s *Server) handleConn(conn *net.UnixConn) {
+	defer conn.Close()
+	pc, err := s.peer(conn)
+	if err != nil {
+		return
+	}
+	r := bufio.NewReaderSize(conn, 64<<10)
+	w := bufio.NewWriter(conn)
+	for {
+		_ = conn.SetReadDeadline(time.Now().Add(30 * time.Second))
+		line, err := readLine(r, s.cfg.MaxRequestBytes)
+		if errors.Is(err, io.EOF) {
+			return
+		}
+		if errors.Is(err, io.ErrShortBuffer) {
+			writeResponse(w, errResponse("request exceeds %d bytes", s.cfg.MaxRequestBytes))
+			return
+		}
+		if err != nil {
+			return
+		}
+		req, derr := decodeRequest(line)
+		var resp Response
+		if derr != nil {
+			resp = errResponse("%v", derr)
+		} else if req.Method == MethodSubmitStream {
+			if !s.authorizePeer(pc, req.Method) {
+				_ = writeResponse(w, errResponse("permission denied"))
+				return
+			}
+			s.submitStreamConn(pc, req, conn, w)
+			return
+		} else if req.Method == MethodWatch {
+			if !s.authorizePeer(pc, req.Method) {
+				_ = writeResponse(w, errResponse("permission denied"))
+				return
+			}
+			s.watchConn(conn, w)
+			return
+		} else {
+			resp = s.safeHandle(pc, req)
+		}
+		if err := writeResponse(w, resp); err != nil {
+			return
+		}
+		if derr != nil {
+			// A malformed frame ends the session; do not try to resync.
+			return
+		}
+	}
+}
+
+type queuedFrame struct {
+	response Response
+	ack      chan error
+}
+
+type connOutputSink struct {
+	conn    *net.UnixConn
+	writer  *bufio.Writer
+	queue   chan queuedFrame
+	initial chan queuedFrame
+	done    chan struct{}
+	once    sync.Once
+}
+
+func newConnOutputSink(conn *net.UnixConn, writer *bufio.Writer) *connOutputSink {
+	s := &connOutputSink{conn: conn, writer: writer, queue: make(chan queuedFrame, 32), initial: make(chan queuedFrame, 1), done: make(chan struct{})}
+	go s.run()
+	return s
+}
+
+func (s *connOutputSink) run() {
+	defer s.once.Do(func() { close(s.done) })
+	var first queuedFrame
+	select {
+	case <-s.done:
+		return
+	case first = <-s.initial:
+	}
+	if !s.send(first) {
+		return
+	}
+	for {
+		select {
+		case <-s.done:
+			return
+		case frame := <-s.queue:
+			if !s.send(frame) {
+				return
+			}
+		}
+	}
+}
+
+func (s *connOutputSink) send(frame queuedFrame) bool {
+	_ = s.conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
+	err := writeResponse(s.writer, frame.response)
+	if frame.ack != nil {
+		frame.ack <- err
+	}
+	return err == nil
+}
+
+func (s *connOutputSink) writeInitial(resp Response) error {
+	frame := queuedFrame{response: resp, ack: make(chan error, 1)}
+	select {
+	case <-s.done:
+		return io.ErrClosedPipe
+	case s.initial <- frame:
+	}
+	select {
+	case err := <-frame.ack:
+		return err
+	case <-s.done:
+		return io.ErrClosedPipe
+	}
+}
+
+func (s *connOutputSink) stop() { s.once.Do(func() { close(s.done) }) }
+
+func (s *connOutputSink) WriteOutput(stream string, chunk []byte) error {
+	frame := queuedFrame{response: Response{Frame: "chunk", Stream: stream, Data: base64.StdEncoding.EncodeToString(chunk), OK: true}}
+	select {
+	case <-s.done:
+		return io.ErrClosedPipe
+	case s.queue <- frame:
+		return nil
+	default:
+		s.once.Do(func() { close(s.done) })
+		return io.ErrShortWrite
+	}
+}
+
+func (s *connOutputSink) write(resp Response) error {
+	frame := queuedFrame{response: resp, ack: make(chan error, 1)}
+	select {
+	case <-s.done:
+		return io.ErrClosedPipe
+	case s.queue <- frame:
+	}
+	select {
+	case err := <-frame.ack:
+		return err
+	case <-s.done:
+		return io.ErrClosedPipe
+	}
+}
+
+func (s *Server) submitStreamConn(pc PeerCred, req Request, conn *net.UnixConn, w *bufio.Writer) {
+	sink := newConnOutputSink(conn, w)
+	resp := s.handleSubmitWithSink(pc, req, sink)
+	if !resp.OK {
+		_ = sink.writeInitial(resp)
+		sink.stop()
+		return
+	}
+	id, _ := hex.DecodeString(resp.ID)
+	defer sink.stop()
+	defer s.store.detachStreamSink(id)
+	if err := sink.writeInitial(resp); err != nil {
+		return
+	}
+	for {
+		snap, ok := s.store.Result(id, 30*time.Second)
+		if !ok {
+			_ = sink.write(errResponse("no such approval"))
+			return
+		}
+		if snap.Status == core.Pending {
+			continue
+		}
+		terminal := Response{Frame: "terminal", OK: true, ID: resp.ID, Status: snap.Status.String(), ExitCode: snap.ExitCode, Truncated: snap.Truncated, TimedOut: snap.TimedOut, Error: snap.RunError}
+		_ = sink.write(terminal)
+		return
+	}
+}
+
+func writeResponse(w *bufio.Writer, resp Response) error {
+	b, err := json.Marshal(resp)
+	if err != nil {
+		return err
+	}
+	if _, err := w.Write(append(b, '\n')); err != nil {
+		return err
+	}
+	return w.Flush()
+}
+
+func (s *Server) watchConn(conn *net.UnixConn, w *bufio.Writer) {
+	changes, unsubscribe := s.store.SubscribeChanges()
+	defer unsubscribe()
+	write := func(changed bool) bool {
+		_ = conn.SetWriteDeadline(time.Now().Add(30 * time.Second))
+		return writeResponse(w, Response{OK: true, Changed: changed}) == nil
+	}
+	// Catch up immediately after every subscribe or reconnect. Consumers fetch
+	// current state; the socket never carries command or approval details.
+	if !write(true) {
+		return
+	}
+	heartbeat := time.NewTicker(20 * time.Second)
+	defer heartbeat.Stop()
+	for {
+		select {
+		case <-s.closed:
+			return
+		case <-changes:
+			if !write(true) {
+				return
+			}
+		case <-heartbeat.C:
+			if !write(false) {
+				return
+			}
+		}
+	}
+}
+
+func (s *Server) safeHandle(pc PeerCred, req Request) (resp Response) {
+	defer func() {
+		if r := recover(); r != nil {
+			fmt.Fprintf(os.Stderr, "tsapproved: panic in handler: %v\n", r)
+			resp = errResponse("internal error")
+		}
+	}()
+	return s.handle(pc, req)
+}
+
+// authorizePeer applies the socket's credential gates (SPEC.md §6, §7).  The
+// uid/gid come from the kernel, never from the request.
+//
+// cred_list is approver-gated, not root-only: it is the durable registry the
+// tailnet UI reads on every normal-route request to enforce the managed-mode
+// narrowing (see ui/app), and it carries no key material — only credential
+// IDs, the (identity, device) pairs they are bound to, labels and creation
+// times.  Root (the `tsapprove` CLI, `audit`, setup) keeps its access; this
+// only widens the reader set to the same local group that may already see
+// pending records and approve/deny over this socket.
+func (s *Server) authorizePeer(pc PeerCred, method string) bool {
+	root := pc.UID == 0
+	approver := root || pc.InGroup(s.cfg.ApproverGID) || pc.InGroup(s.cfg.SocketGID)
+	switch method {
+	case MethodPing, MethodSubmit, MethodSubmitStream, MethodResult:
+		return true
+	case MethodPending, MethodApproveBegin, MethodApprove, MethodDeny,
+		MethodBootstrapClaim, MethodBootstrapFin, MethodCredList, MethodWatch:
+		return approver
+	case MethodEnrollBegin, MethodEnrollFinish,
+		MethodBootstrapBegin:
+		// Enrollment and bootstrap are root-only and console-only (SPEC.md
+		// §4).  The console part is enforced by only exposing this over the
+		// local socket; bootstrap_begin additionally requires an empty,
+		// unsealed registry.
+		return root
+	}
+	return false
+}
+
+func (s *Server) handle(pc PeerCred, req Request) Response {
+	if req.Method == "" {
+		return errResponse("method is required")
+	}
+	if !s.authorizePeer(pc, req.Method) {
+		return errResponse("permission denied")
+	}
+	switch req.Method {
+	case MethodPing:
+		return Response{OK: true}
+	case MethodSubmit:
+		return s.handleSubmit(pc, req)
+	case MethodResult:
+		return s.handleResult(pc, req)
+	case MethodPending:
+		return s.handlePending()
+	case MethodApproveBegin:
+		return s.handleApproveBegin(req)
+	case MethodApprove:
+		return s.handleApprove(req)
+	case MethodDeny:
+		return s.handleDeny(req)
+	case MethodEnrollBegin:
+		return s.handleEnrollBegin(req)
+	case MethodEnrollFinish:
+		return s.handleEnrollFinish(req)
+	case MethodCredList:
+		return Response{OK: true, Credentials: s.store.ListCredentials()}
+	case MethodBootstrapBegin:
+		return s.handleBootstrapBegin()
+	case MethodBootstrapClaim:
+		return s.handleBootstrapClaim(req)
+	case MethodBootstrapFin:
+		return s.handleBootstrapFinish(req)
+	default:
+		return errResponse("unknown method %q", req.Method)
+	}
+}
+
+func (s *Server) handleSubmit(pc PeerCred, req Request) Response {
+	return s.handleSubmitWithSink(pc, req, nil)
+}
+
+func (s *Server) handleSubmitWithSink(pc PeerCred, req Request, sink OutputSink) Response {
+	argv, err := argvBytes(req.Argv)
+	if err != nil {
+		return errResponse("%v", err)
+	}
+	if err := validateCwd(req.Cwd); err != nil {
+		return errResponse("%v", err)
+	}
+	if err := requireNonblankReason(req.Reason); err != nil {
+		return errResponse("%v", err)
+	}
+	if err := validateReason(req.Reason); err != nil {
+		return errResponse("%v", err)
+	}
+	snap, err := s.store.SubmitStreaming(argv, req.Cwd, req.Reason, pc.UID, sink)
+	if err != nil {
+		return errResponse("%v", err)
+	}
+	return Response{
+		OK: true, ID: hex.EncodeToString(snap.ID),
+		StatementHash: hex.EncodeToString(snap.Challenge),
+		ExpiresAt:     snap.ExpiresAt,
+		Statement:     base64.StdEncoding.EncodeToString(snap.Statement),
+		Challenge:     hex.EncodeToString(snap.Challenge),
+		Rendered:      snap.Rendered,
+	}
+}
+
+func (s *Server) handleResult(pc PeerCred, req Request) Response {
+	id, err := parseHexID(req.ID, 16)
+	if err != nil {
+		return errResponse("%v", err)
+	}
+	snap, ok := s.store.Result(id, 0)
+	if !ok {
+		return errResponse("no such approval")
+	}
+	if pc.UID != 0 && snap.RequesterUID != pc.UID {
+		return errResponse("permission denied")
+	}
+	wait := 30 * time.Second
+	if req.WaitMS != 0 {
+		if req.WaitMS < 0 || req.WaitMS > MaxWaitMillis {
+			return errResponse("wait_ms must be between 1 and %d", MaxWaitMillis)
+		}
+		wait = time.Duration(req.WaitMS) * time.Millisecond
+	}
+	snap, _ = s.store.Result(id, wait)
+	resp := Response{OK: true, ID: req.ID, Status: snap.Status.String(), Truncated: snap.Truncated, TimedOut: snap.TimedOut}
+	if snap.ExitCode != nil {
+		resp.ExitCode = snap.ExitCode
+	}
+	resp.Stdout = base64.StdEncoding.EncodeToString(snap.Stdout)
+	resp.Stderr = base64.StdEncoding.EncodeToString(snap.Stderr)
+	return resp
+}
+
+func (s *Server) handlePending() Response {
+	snaps := s.store.PendingList()
+	out := make([]PendingInfo, 0, len(snaps))
+	for _, p := range snaps {
+		info := PendingInfo{
+			ID: hex.EncodeToString(p.ID), Statement: base64.StdEncoding.EncodeToString(p.Statement),
+			Challenge: hex.EncodeToString(p.Challenge), Rendered: p.Rendered,
+			ExpiresAt: p.ExpiresAt, RequesterUID: p.RequesterUID, Status: p.Status.String(),
+			CreatedAt: p.CreatedAt, ExitCode: p.ExitCode,
+		}
+		if display, ok := core.DecodeDisplayData(p.Statement); ok {
+			info.IssuedAt = display.IssuedAt
+			info.ExpiresAt = display.ExpiresAt
+			info.RequesterUID = display.RequesterUID
+			info.Argv = display.Argv
+			info.Cwd = display.Cwd
+			info.Reason = display.Reason
+			info.Env = make([]DisplayEnv, len(display.Env))
+			for i, kv := range display.Env {
+				info.Env[i] = DisplayEnv{Name: kv[0], Value: kv[1]}
+			}
+		}
+		out = append(out, info)
+	}
+	return Response{OK: true, Pending: out}
+}
+
+// checkPolicyIdentity is the explicit-policy allowlist check: the verified
+// decision restricted to what the socket knows about an acting identity (its
+// login name). The peer's tags and stable device IDs are tailnet facts the
+// daemon never sees, so only the identity list can match here.
+func (s *Server) checkPolicyIdentity(identity string) error {
+	if ok, why := core.Authorize(core.Peer{LoginName: identity, Role: s.cfg.Policy.RequiredRole}, s.cfg.Policy); !ok {
+		return fmt.Errorf("identity is not admitted: %s", why)
+	}
+	return nil
+}
+
+// checkApprover gates the acting identity on the approve/deny paths.  Two
+// durable authorities can admit it:
+//
+//  1. the sealed credential registry — an identity with an enrolled passkey
+//     is an approver by enrollment.  This is the durable enrollment-based
+//     narrowing: the bootstrap window exists to create exactly this kind of
+//     approver, and a no-identity fresh setup (empty policy.identities) has
+//     no other allowlist.  The registry only ever grows through root-run
+//     enrollment or the one-shot bootstrap, so it cannot be self-serve.
+//  2. the explicit policy, preserved verbatim — deployments that manage
+//     admission in the config keep working unchanged.
+//
+// Approval afterwards still requires an actual verified passkey assertion
+// (BeginLogin/FinishLogin, user verification required); this gate only
+// decides who may start the ceremony.
+func (s *Server) checkApprover(identity string) error {
+	if len(s.store.CredentialsFor(identity)) > 0 {
+		return nil
+	}
+	return s.checkPolicyIdentity(identity)
+}
+
+// policyConfigured reports whether the config carries an explicit principal
+// allowlist (identity, tag or device entries).
+func policyConfigured(p core.Policy) bool {
+	return len(p.Identities) > 0 || len(p.Tags) > 0 || len(p.Devices) > 0
+}
+
+// checkBootstrapIdentity gates the claiming identity of the one-shot
+// bootstrap window.  With an explicit policy configured, the previous
+// behaviour is preserved verbatim: only an identity the policy admits may
+// claim.  With NO principals configured — the no-identity fresh setup — any
+// well-formed identity may claim: the window is capability-gated instead
+// (the tailnet capability checked at the UI's admission layer, plus the
+// root-held one-time key, the single claim and the durable seal), and the
+// entire point of the window is to enroll an identity no list contains yet.
+func (s *Server) checkBootstrapIdentity(identity string) error {
+	if policyConfigured(s.cfg.Policy) {
+		return s.checkPolicyIdentity(identity)
+	}
+	return nil
+}
+
+func (s *Server) handleApproveBegin(req Request) Response {
+	id, err := parseHexID(req.ID, 16)
+	if err != nil {
+		return errResponse("%v", err)
+	}
+	if err := validateIdentity(req.Identity); err != nil {
+		return errResponse("%v", err)
+	}
+	if err := s.checkApprover(req.Identity); err != nil {
+		return errResponse("%v", err)
+	}
+	snap, ok := s.store.Result(id, 0)
+	if !ok {
+		return errResponse("no such approval")
+	}
+	if snap.Status != core.Pending {
+		return errResponse("approval is %s", snap.Status)
+	}
+	opts, _, err := s.wa.BeginLogin(req.Identity, snap.Challenge)
+	if err != nil {
+		return errResponse("%v", err)
+	}
+	raw, err := json.Marshal(opts)
+	if err != nil {
+		return errResponse("internal error")
+	}
+	return Response{OK: true, ID: req.ID, PublicKey: raw, ExpiresAt: snap.ExpiresAt}
+}
+
+func (s *Server) handleApprove(req Request) Response {
+	id, err := parseHexID(req.ID, 16)
+	if err != nil {
+		return errResponse("%v", err)
+	}
+	if err := validateIdentity(req.Identity); err != nil {
+		return errResponse("%v", err)
+	}
+	if err := validateDevice(req.Device); err != nil {
+		return errResponse("%v", err)
+	}
+	if err := validateBlob("assertion", req.Assertion); err != nil {
+		return errResponse("%v", err)
+	}
+	if err := s.checkApprover(req.Identity); err != nil {
+		return errResponse("%v", err)
+	}
+	snap, ok := s.store.Result(id, 0)
+	if !ok {
+		return errResponse("no such approval")
+	}
+	if snap.Status != core.Pending {
+		return errResponse("approval is %s", snap.Status)
+	}
+	cred, err := s.wa.FinishLogin(req.Identity, snap.Challenge, bytes.NewReader([]byte(req.Assertion)))
+	if err != nil {
+		return errResponse("assertion rejected: %v", err)
+	}
+	_, verdict, err := s.store.Approve(id, req.Identity, req.Device, cred.ID, []byte(req.Assertion))
+	if err != nil {
+		return errResponse("%v", err)
+	}
+	if !verdict.Execute {
+		return Response{OK: false, Error: "approval rejected", Reason: verdict.Reason}
+	}
+	go func() { s.execute(id) }()
+	return Response{OK: true, ID: req.ID, Status: core.Consumed.String()}
+}
+
+type outputStreamWriter struct {
+	sink   OutputSink
+	stream string
+}
+
+func (w outputStreamWriter) Write(p []byte) (int, error) {
+	if err := w.sink.WriteOutput(w.stream, append([]byte(nil), p...)); err != nil {
+		return len(p), nil
+	}
+	return len(p), nil
+}
+
+// execute runs an already-consumed approval and records the outcome.  The
+// record was consumed under the store lock before this goroutine existed, so
+// it can run at most once.
+func (s *Server) execute(id []byte) {
+	snap, ok := s.store.Result(id, 0)
+	if !ok {
+		return
+	}
+	var res ExecResult
+	var err error
+	if runner, ok := s.store.runner.(interface {
+		RunStreaming([][]byte, string, [][2]string, time.Duration, int, io.Writer, io.Writer) (ExecResult, error)
+	}); ok {
+		sink := s.store.streamSink(id)
+		if sink != nil {
+			res, err = runner.RunStreaming(snap.Argv, snap.Cwd, snap.Env, s.cfg.ExecTimeout, s.cfg.MaxOutputBytes, outputStreamWriter{sink, "stdout"}, outputStreamWriter{sink, "stderr"})
+		} else {
+			res, err = s.store.runner.Run(snap.Argv, snap.Cwd, snap.Env, s.cfg.ExecTimeout, s.cfg.MaxOutputBytes)
+		}
+	} else {
+		res, err = s.store.runner.Run(snap.Argv, snap.Cwd, snap.Env, s.cfg.ExecTimeout, s.cfg.MaxOutputBytes)
+	}
+	if rerr := s.store.RecordExecution(id, res, err); rerr != nil {
+		fmt.Fprintf(os.Stderr, "tsapproved: record execution %x: %v\n", id, rerr)
+	}
+}
+
+func (s *Server) handleDeny(req Request) Response {
+	id, err := parseHexID(req.ID, 16)
+	if err != nil {
+		return errResponse("%v", err)
+	}
+	if err := validateIdentity(req.Identity); err != nil {
+		return errResponse("%v", err)
+	}
+	if err := validateDevice(req.Device); err != nil {
+		return errResponse("%v", err)
+	}
+	if err := s.checkApprover(req.Identity); err != nil {
+		return errResponse("%v", err)
+	}
+	if _, err := s.store.Deny(id, req.Identity, req.Device); err != nil {
+		return errResponse("%v", err)
+	}
+	return Response{OK: true, ID: req.ID, Status: core.Denied.String()}
+}
+
+func (s *Server) handleEnrollBegin(req Request) Response {
+	if err := validateIdentity(req.Identity); err != nil {
+		return errResponse("%v", err)
+	}
+	if err := validateLabel(req.Label); err != nil {
+		return errResponse("%v", err)
+	}
+	token := make([]byte, 32)
+	if _, err := rand.Read(token); err != nil {
+		return errResponse("internal error")
+	}
+	opts, session, err := s.wa.BeginRegistration(req.Identity)
+	if err != nil {
+		return errResponse("%v", err)
+	}
+	tok := hex.EncodeToString(token)
+	expires := s.clock().Add(5 * time.Minute)
+	s.enrollMu.Lock()
+	// One live enrollment window at a time; a new one revokes the old.
+	s.enrollments = map[string]*enrollSession{
+		tok: {identity: req.Identity, label: req.Label, session: session, expires: expires},
+	}
+	s.enrollMu.Unlock()
+	raw, err := json.Marshal(opts)
+	if err != nil {
+		return errResponse("internal error")
+	}
+	if s.trace != nil {
+		s.trace.Event("enroll_begin", map[string]any{"identity": req.Identity, "expires": expires.Unix()})
+	}
+	return Response{
+		OK: true, PublicKey: raw, Token: tok, ExpiresAt: expires.Unix(),
+		URL: s.cfg.Origin + "/enroll?token=" + tok,
+	}
+}
+
+func (s *Server) handleEnrollFinish(req Request) Response {
+	if err := validateIdentity(req.Identity); err != nil {
+		return errResponse("%v", err)
+	}
+	if err := validateDevice(req.Device); err != nil {
+		return errResponse("%v", err)
+	}
+	if err := validateLabel(req.Label); err != nil {
+		return errResponse("%v", err)
+	}
+	if err := validateBlob("credential", req.Credential); err != nil {
+		return errResponse("%v", err)
+	}
+	// Consume the token before verifying: a failed ceremony burns the window.
+	s.enrollMu.Lock()
+	es, ok := s.enrollments[req.Token]
+	delete(s.enrollments, req.Token)
+	s.enrollMu.Unlock()
+	if !ok {
+		return errResponse("unknown or used enrollment token")
+	}
+	if s.clock().After(es.expires) {
+		return errResponse("enrollment window expired")
+	}
+	if es.identity != req.Identity {
+		return errResponse("enrollment identity mismatch")
+	}
+	cred, err := s.wa.FinishRegistration(req.Identity, es.session, bytes.NewReader([]byte(req.Credential)))
+	if err != nil {
+		return errResponse("registration rejected: %v", err)
+	}
+	label := req.Label
+	if label == "" {
+		label = es.label
+	}
+	if err := s.store.AddCredential(Credential{
+		ID: cred.ID, Key: *cred, BoundIdentity: req.Identity, BoundDevice: req.Device,
+		Label: label, CreatedAt: s.clock(),
+	}); err != nil {
+		return errResponse("%v", err)
+	}
+	if s.trace != nil {
+		s.trace.Event("enroll_finish", map[string]any{"identity": req.Identity, "cred": hex.EncodeToString(cred.ID)})
+	}
+	return Response{OK: true, CredID: hex.EncodeToString(cred.ID)}
+}
+
+// ---------------------------------------------------------------- bootstrap
+//
+// The first-approver flow (SPEC.md §4.1): a root operator over SSH asks the
+// daemon for a one-shot URL; the URL's #key= fragment is carried to an
+// admitted phone browser, which erases it immediately, claims the window,
+// and runs the WebAuthn registration.  The credential is bound to the
+// claiming connection's (identity, device) pair, the registry is sealed
+// durably, and the window can never be re-opened afterwards.
+
+// handleBootstrapBegin opens the window.  Root-only over the local socket
+// (checked by authorizePeer); refused while any credential exists or the
+// seal file is present.  The key exists only in this response, which only
+// the invoking CLI's stdout sees — it is never audited, traced or logged.
+func (s *Server) handleBootstrapBegin() Response {
+	if ok, why := s.store.BootstrapAvailable(); !ok {
+		return errResponse("bootstrap unavailable: %s", why)
+	}
+	key := make([]byte, bootstrapKeySize)
+	if _, err := rand.Read(key); err != nil {
+		return errResponse("internal error")
+	}
+	expires := s.clock().Add(bootstrapWindow)
+	s.enrollMu.Lock()
+	// One live window at a time; a new one revokes the old.
+	s.bootstrap = &bootstrapSession{
+		keyHash: sha256.Sum256(key),
+		expires: expires,
+	}
+	s.enrollMu.Unlock()
+	if s.trace != nil {
+		s.trace.Event("bootstrap_begin", map[string]any{"expires": expires.Unix()})
+	}
+	s.auditBootstrap("opened", expires)
+	return Response{
+		OK:        true,
+		URL:       s.cfg.Origin + "/bootstrap#key=" + base64.RawURLEncoding.EncodeToString(key),
+		ExpiresAt: expires.Unix(),
+	}
+}
+
+// auditBootstrap writes an audit entry for the bootstrap window that carries
+// no secret: no key, no URL.
+func (s *Server) auditBootstrap(decision string, expires time.Time) {
+	_ = s.store.Audit(AuditEntry{
+		Event: "bootstrap", Decision: decision,
+		Reason: fmt.Sprintf("bootstrap window %s; expires %s", decision, expires.UTC().Format(time.RFC3339)),
+	})
+}
+
+// parseBootstrapKey decodes the base64url key from the URL fragment.
+func parseBootstrapKey(key string) ([]byte, error) {
+	if err := validateKey(key); err != nil {
+		return nil, err
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(key)
+	if err != nil {
+		return nil, errors.New("key is malformed")
+	}
+	if len(raw) != bootstrapKeySize {
+		return nil, errors.New("key is malformed")
+	}
+	return raw, nil
+}
+
+// handleBootstrapClaim is called by the UI on behalf of the admitted browser
+// connection: it proves knowledge of the key, locks the window to this
+// connection's (identity, device) pair, and returns the WebAuthn creation
+// options for the passkey setup.  The identity gate is capability-shaped
+// (checkBootstrapIdentity): the claiming peer's authority comes from the
+// tailnet capability the UI already verified plus the root-held one-time
+// key — never from enrollment (the claimer is enrolling) and, in a
+// no-identity fresh setup, not from an allowlist either, because none is
+// configured.
+func (s *Server) handleBootstrapClaim(req Request) Response {
+	if err := validateIdentity(req.Identity); err != nil {
+		return errResponse("%v", err)
+	}
+	if err := validateDevice(req.Device); err != nil {
+		return errResponse("%v", err)
+	}
+	if err := s.checkBootstrapIdentity(req.Identity); err != nil {
+		return errResponse("%v", err)
+	}
+	raw, err := parseBootstrapKey(req.Key)
+	if err != nil {
+		return errResponse("%v", err)
+	}
+	sum := sha256.Sum256(raw)
+
+	s.enrollMu.Lock()
+	bs := s.bootstrap
+	if bs == nil || bs.keyHash != sum {
+		s.enrollMu.Unlock()
+		return errResponse("unknown or expired bootstrap key")
+	}
+	if s.clock().After(bs.expires) {
+		s.bootstrap = nil
+		s.enrollMu.Unlock()
+		return errResponse("bootstrap window expired")
+	}
+	if bs.claimed {
+		s.enrollMu.Unlock()
+		return errResponse("bootstrap window was already claimed")
+	}
+	opts, session, err := s.wa.BeginRegistration(req.Identity)
+	if err != nil {
+		s.bootstrap = nil
+		s.enrollMu.Unlock()
+		return errResponse("%v", err)
+	}
+	// One claim per window: from here the registration is locked to this
+	// connection's (identity, device) pair.
+	bs.claimed = true
+	bs.identity = req.Identity
+	bs.device = req.Device
+	bs.session = session
+	s.enrollMu.Unlock()
+
+	rawOpts, err := json.Marshal(opts)
+	if err != nil {
+		return errResponse("internal error")
+	}
+	if s.trace != nil {
+		s.trace.Event("bootstrap_claim", map[string]any{"expires": bs.expires.Unix()})
+	}
+	return Response{OK: true, PublicKey: rawOpts, ExpiresAt: bs.expires.Unix()}
+}
+
+// handleBootstrapFinish verifies the attestation and registers the first
+// credential bound to the claiming connection's (identity, device) pair.
+// The window is consumed before verification — a failed ceremony burns it —
+// and the durable seal is written by the store under one lock, so concurrent
+// finishes cannot both register.
+func (s *Server) handleBootstrapFinish(req Request) Response {
+	if err := validateIdentity(req.Identity); err != nil {
+		return errResponse("%v", err)
+	}
+	if err := validateDevice(req.Device); err != nil {
+		return errResponse("%v", err)
+	}
+	if err := validateBlob("credential", req.Credential); err != nil {
+		return errResponse("%v", err)
+	}
+	raw, err := parseBootstrapKey(req.Key)
+	if err != nil {
+		return errResponse("%v", err)
+	}
+	sum := sha256.Sum256(raw)
+
+	s.enrollMu.Lock()
+	bs := s.bootstrap
+	if bs == nil || bs.keyHash != sum {
+		s.enrollMu.Unlock()
+		return errResponse("unknown or expired bootstrap key")
+	}
+	if s.clock().After(bs.expires) {
+		s.bootstrap = nil
+		s.enrollMu.Unlock()
+		return errResponse("bootstrap window expired")
+	}
+	if !bs.claimed || bs.identity != req.Identity || bs.device != req.Device {
+		s.enrollMu.Unlock()
+		return errResponse("bootstrap window is not claimed by this identity and device")
+	}
+	// Consume before verifying: a failed ceremony burns the window.
+	session := bs.session
+	s.bootstrap = nil
+	s.enrollMu.Unlock()
+
+	cred, err := s.wa.FinishRegistration(req.Identity, session, bytes.NewReader([]byte(req.Credential)))
+	if err != nil {
+		return errResponse("registration rejected: %v", err)
+	}
+	if err := s.store.BootstrapComplete(Credential{
+		ID: cred.ID, Key: *cred,
+		BoundIdentity: req.Identity, BoundDevice: req.Device,
+		Label: "bootstrap first approver", CreatedAt: s.clock(),
+	}); err != nil {
+		return errResponse("%v", err)
+	}
+	return Response{OK: true, CredID: hex.EncodeToString(cred.ID)}
+}

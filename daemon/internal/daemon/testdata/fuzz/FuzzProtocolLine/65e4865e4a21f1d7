@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("{\"method\":\"approve\",\"id\":\"00\",\"identity\":\"a\",\"assertion\"\x1e\"{}\"}")

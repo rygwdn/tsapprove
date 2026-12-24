@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<!--
+  tsapprove daemon — the root approval daemon (launchd).
+
+  `tsapprove setup` generates this plist (from the reviewed template inside
+  the binary, with the operator's real paths); this checked-in copy is the
+  manual-install fallback at the default prefix. To register for real
+  (deliberate, operator run, requires sudo — NOT done by install.sh):
+
+    sudo cp /usr/local/share/tsapprove/launchd/dev.tsapprove.daemon.plist \
+            /Library/LaunchDaemons/
+    sudo launchctl bootstrap system /Library/LaunchDaemons/dev.tsapprove.daemon.plist
+
+  It runs `tsapprove daemon -service` (root, unix socket only, no network
+  listener). -service refuses to start unless launchd (or systemd) is the
+  parent, so a root shell copy cannot pose as the system service. KeepRun
+  on a clean exit 0 would restart the daemon needlessly, so the daemon should
+  stay up and crash-restart on nonzero exits.
+-->
+<dict>
+  <key>Label</key>
+  <string>dev.tsapprove.daemon</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/bin/tsapprove</string>
+    <string>daemon</string>
+    <string>-service</string>
+    <string>-config</string>
+    <string>/etc/tsapprove/config.toml</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+  <key>ProcessType</key>
+  <string>Background</string>
+  <key>RootDirectory</key>
+  <string></string>
+  <key>Umask</key>
+  <integer>23</integer><!-- 0027: files the daemon creates default 0640/0700 dirs -->
+  <key>StandardOutPath</key>
+  <string>/var/log/tsapproved.log</string>
+  <key>StandardErrorPath</key>
+  <string>/var/log/tsapproved.log</string>
+</dict>
+</plist>

@@ -1,0 +1,59 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>tsapprove — {{.FQDN}}</title>
+<link rel="manifest" href="/manifest.webmanifest">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="tsapprove">
+<meta name="theme-color" content="#141414">
+<link rel="stylesheet" href="/static/style.css">
+<script src="/static/handoff.js" defer></script>
+<script src="/static/index.js" defer></script>
+</head>
+<body>
+<main>
+  <h1>Root approvals</h1>
+  <p class="host">{{.FQDN}}</p>
+
+  <section class="push">
+    <button id="enable-push" type="button">Enable notifications on this device</button>
+    <p id="push-status" role="status" aria-live="polite"></p>
+  </section>
+
+  <section>
+    <h2>Pending</h2>
+    {{if .Pending}}
+    {{range .Pending}}
+    <article class="request pending">
+      <p class="meta"><span class="k">id</span> <code class="id">{{.ID}}</code>
+        <span class="k">expires</span> {{.Expires}}</p>
+      <pre class="rendered">{{.Rendered}}</pre>
+      <p><a href="/a/{{.ID}}">Review and approve</a></p>
+    </article>
+    {{end}}
+    {{else}}
+    <p class="empty">Nothing waiting for approval.</p>
+    {{end}}
+  </section>
+
+  <section>
+    <h2>Completed</h2>
+    {{if .Done}}
+    {{range .Done}}
+    <article class="request done">
+      <p class="meta"><span class="k">id</span> <code class="id">{{.ID}}</code>
+        <span class="k">status</span> {{.Status}}
+        {{if .ExitCode}}<span class="k">exit</span> {{.ExitCode}}{{end}}
+        <span class="k">created</span> {{.Created}}</p>
+      <pre class="rendered">{{.Rendered}}</pre>
+    </article>
+    {{end}}
+    {{else}}
+    <p class="empty">No completed requests yet.</p>
+    {{end}}
+  </section>
+</main>
+</body>
+</html>

@@ -1,0 +1,126 @@
+name: Build, test, and release
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-14]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: daemon/go.mod
+          cache-dependency-path: |
+            daemon/go.sum
+            ui/go.sum
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+      - name: Install Dafny
+        run: dotnet tool install --global Dafny --version 4.11.0
+      - name: Add .NET tools to PATH
+        run: echo "$HOME/.dotnet/tools" >> "$GITHUB_PATH"
+      - name: Generate verified kernel, vet, and test daemon
+        run: bash daemon/run.sh
+      - name: Test UI module
+        working-directory: ui
+        run: go vet ./... && go test -race -count=1 ./...
+      - name: Run local single-binary e2e
+        run: bash daemon/e2e-single-binary.sh
+
+  release-build:
+    name: Release build (${{ matrix.goos }}/${{ matrix.goarch }})
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: test
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goos: linux
+            goarch: amd64
+          - goos: linux
+            goarch: arm64
+          - goos: darwin
+            goarch: amd64
+          - goos: darwin
+            goarch: arm64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: daemon/go.mod
+          cache-dependency-path: |
+            daemon/go.sum
+            ui/go.sum
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+      - name: Install Dafny
+        run: dotnet tool install --global Dafny --version 4.11.0
+      - name: Add .NET tools to PATH
+        run: echo "$HOME/.dotnet/tools" >> "$GITHUB_PATH"
+      - name: Generate verified kernel
+        run: bash daemon/run.sh --build-only
+      - name: Build archives
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME}"
+          archive="tsapprove_${version}_${GOOS}_${GOARCH}"
+          mkdir -p "dist/${archive}"
+          for binary in tsapprove tsapproved; do
+            (cd daemon && go build -trimpath -ldflags="-X main.version=${version}" -o "../dist/${archive}/${binary}" "./cmd/${binary}")
+          done
+          (cd ui && go build -trimpath -ldflags="-X main.version=${version}" -o "../dist/${archive}/tsapprove-ui" ./cmd/tsapprove-ui)
+          cp THIRD_PARTY_NOTICES.md "dist/${archive}/"
+          cp -R THIRD_PARTY_LICENSES "dist/${archive}/"
+          tar -C dist -czf "dist/${archive}.tar.gz" "${archive}"
+          (cd dist && sha256sum "${archive}.tar.gz" > "${archive}.tar.gz.sha256")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: dist/*.tar.gz*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish-release:
+    name: Publish tagged release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: release-build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: dist
+      - name: Verify and combine checksums
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum -c ./*.sha256
+          cat ./*.sha256 > SHA256SUMS
+      - uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/*.tar.gz
+            dist/SHA256SUMS

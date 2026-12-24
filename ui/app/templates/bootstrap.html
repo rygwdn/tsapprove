@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>tsapprove — first-approver setup</title>
+<link rel="stylesheet" href="/static/style.css">
+<script src="/static/bootstrap.js" defer></script>
+</head>
+<body>
+<main>
+  <h1>First-approver setup</h1>
+  <section class="meta">
+    <p>This page registers a passkey and binds it to <em>this device and your
+    tailnet identity</em>. It only works while the one-time bootstrap window
+    on the host is open, and it works exactly once.</p>
+  </section>
+
+  <section class="actions">
+    <button id="register" type="button" hidden>Set up passkey</button>
+  </section>
+
+  <p id="status" role="status" aria-live="polite"></p>
+
+  <section class="note">
+    <p>The key that brought you here was erased from the address bar the
+    moment this page loaded. Nothing about it is stored on this page, and the
+    server never saw it.</p>
+  </section>
+</main>
+</body>
+</html>
