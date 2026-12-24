@@ -7,7 +7,7 @@
 #      tsapprove sudo submit -> approve -> consumed round trip
 # Everything under /tmp; no system state touched, no tailnet enrollment.
 set -u
-export PATH="$HOME/workspace/tools/go/bin:$HOME/go/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+export PATH="$HOME/workspace/tools/go/bin:$HOME/go/bin:/opt/homebrew/bin:$PATH"
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 DAEMON="$REPO/daemon"
 GROUP_GID="$(id -g)"
