@@ -29,10 +29,21 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 8.0.x
-      - name: Install Dafny
-        run: dotnet tool install --global Dafny --version 4.11.0
-      - name: Add .NET tools to PATH
-        run: echo "$HOME/.dotnet/tools" >> "$GITHUB_PATH"
+      - name: Install pinned Dafny distribution with bundled Z3
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "${RUNNER_OS}-${RUNNER_ARCH}" in
+            Linux-X64) archive="dafny-4.11.0-x64-ubuntu-22.04.zip" ;;
+            macOS-X64) archive="dafny-4.11.0-x64-macos-13.zip" ;;
+            macOS-ARM64) archive="dafny-4.11.0-arm64-macos-13.zip" ;;
+            *) echo "Unsupported Dafny runner: ${RUNNER_OS}-${RUNNER_ARCH}" >&2; exit 1 ;;
+          esac
+          curl --fail --location --retry 3 \
+            "https://github.com/dafny-lang/dafny/releases/download/v4.11.0/${archive}" \
+            --output "$RUNNER_TEMP/dafny.zip"
+          unzip -q "$RUNNER_TEMP/dafny.zip" -d "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/dafny" >> "$GITHUB_PATH"
       - name: Generate verified kernel, vet, and test daemon
         run: bash daemon/run.sh
       - name: Test UI module
@@ -69,10 +80,21 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 8.0.x
-      - name: Install Dafny
-        run: dotnet tool install --global Dafny --version 4.11.0
-      - name: Add .NET tools to PATH
-        run: echo "$HOME/.dotnet/tools" >> "$GITHUB_PATH"
+      - name: Install pinned Dafny distribution with bundled Z3
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "${RUNNER_OS}-${RUNNER_ARCH}" in
+            Linux-X64) archive="dafny-4.11.0-x64-ubuntu-22.04.zip" ;;
+            macOS-X64) archive="dafny-4.11.0-x64-macos-13.zip" ;;
+            macOS-ARM64) archive="dafny-4.11.0-arm64-macos-13.zip" ;;
+            *) echo "Unsupported Dafny runner: ${RUNNER_OS}-${RUNNER_ARCH}" >&2; exit 1 ;;
+          esac
+          curl --fail --location --retry 3 \
+            "https://github.com/dafny-lang/dafny/releases/download/v4.11.0/${archive}" \
+            --output "$RUNNER_TEMP/dafny.zip"
+          unzip -q "$RUNNER_TEMP/dafny.zip" -d "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/dafny" >> "$GITHUB_PATH"
       - name: Generate verified kernel
         run: bash daemon/run.sh --build-only
       - name: Build archives
