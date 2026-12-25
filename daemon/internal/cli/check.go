@@ -70,6 +70,17 @@ func checkSetup(st Streams, p setup.Plan, ops setup.Ops) error {
 	if group == "" {
 		group = setup.DefaultGroupName
 	}
+	// TSA-16: on NixOS a real run creates nothing imperatively — it emits
+	// a NixOS module (activation owns users/groups/units). The dry-run
+	// must say so instead of promising groupadd/useradd/systemctl.
+	nixOS := ops.GOOS() == "linux" && setup.IsNixOSHost()
+	if nixOS {
+		info("NixOS host", "detected via /etc/os-release (ID=nixos) — a real run would emit "+filepath.Join(t.shareDir, setup.NixOSModuleRelPath)+" and perform no imperative provisioning; accounts/services are declarative (import the module, nixos-rebuild switch, re-run)")
+	}
+	createVerdict := "a real run would create it"
+	if nixOS {
+		createVerdict = "a real run would NOT create it — it is declarative in the emitted NixOS module (import, nixos-rebuild switch, re-run)"
+	}
 
 	// ---- group
 	if p.GroupGID != 0 {
@@ -79,7 +90,7 @@ func checkSetup(st Streams, p setup.Plan, ops setup.Ops) error {
 	} else if exists {
 		ok("group "+group, fmt.Sprintf("exists (gid %d)", gid))
 	} else {
-		miss("group "+group, "does not exist — a real run would create it")
+		miss("group "+group, "does not exist — "+createVerdict)
 	}
 
 	// ---- dedicated UI service account
@@ -94,7 +105,7 @@ func checkSetup(st Streams, p setup.Plan, ops setup.Ops) error {
 	} else if exists {
 		ok("UI service account "+uiUser, fmt.Sprintf("exists (uid %d)", uid))
 	} else {
-		miss("UI service account "+uiUser, "does not exist — a real run would create it")
+		miss("UI service account "+uiUser, "does not exist — "+createVerdict)
 	}
 
 	// ---- config (read + load only; loading is the daemon's own validator)
@@ -124,6 +135,13 @@ func checkSetup(st Streams, p setup.Plan, ops setup.Ops) error {
 
 	// ---- service definitions
 	goos := ops.GOOS()
+	if goos == "linux" {
+		profile := "safe (default)"
+		if p.RelaxedUnits {
+			profile = "RELAXED (--relaxed-units) — drops the sandbox axes SPEC §4 documents; trade-off stated there and in each generated unit"
+		}
+		info("Linux service profile", profile)
+	}
 	var staged, systemDirDefs []string
 	switch goos {
 	case "darwin":
@@ -138,14 +156,20 @@ func checkSetup(st Streams, p setup.Plan, ops setup.Ops) error {
 			}
 		}
 	case "linux":
-		staged = []string{
-			filepath.Join(t.shareDir, "systemd", setup.SystemdDaemonUnit),
-			filepath.Join(t.shareDir, "systemd", "tsapprove-ui.service"),
-		}
-		if t.prefix == "" {
-			systemDirDefs = []string{
-				filepath.Join(setup.SystemdUnitDir, setup.SystemdDaemonUnit),
-				filepath.Join(setup.SystemdUnitDir, setup.UIDaemonLabel+".service"),
+		if nixOS {
+			// TSA-16: NixOS activation owns /etc/systemd/system — the run
+			// stages the declarative module, not unit files it would clobber.
+			staged = []string{filepath.Join(t.shareDir, setup.NixOSModuleRelPath)}
+		} else {
+			staged = []string{
+				filepath.Join(t.shareDir, "systemd", setup.SystemdDaemonUnit),
+				filepath.Join(t.shareDir, "systemd", "tsapprove-ui.service"),
+			}
+			if t.prefix == "" {
+				systemDirDefs = []string{
+					filepath.Join(setup.SystemdUnitDir, setup.SystemdDaemonUnit),
+					filepath.Join(setup.SystemdUnitDir, setup.UIDaemonLabel+".service"),
+				}
 			}
 		}
 	default:
@@ -170,6 +194,9 @@ func checkSetup(st Streams, p setup.Plan, ops setup.Ops) error {
 	regNote := "a real run would register it"
 	if t.prefix != "" {
 		regNote = "prefix staging never registers services"
+	}
+	if nixOS {
+		regNote = "a real run registers nothing imperatively on NixOS — import the emitted module and run nixos-rebuild switch"
 	}
 	for _, label := range []string{setup.DaemonLabel, setup.UIDaemonLabel} {
 		if running, err := ops.ServiceRunning(goos, label); err != nil {

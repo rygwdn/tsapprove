@@ -268,6 +268,92 @@ service manager, with no terminal to print the sign-in link (and, for the
 dedicated account, no session to complete it in). A skipped registration is
 stated in the output with the exact completing step.
 
+### Linux service profiles (execution context, TSA-16)
+
+The generated Linux definitions (systemd units, and the NixOS module below)
+run inside an execution-context sandbox chosen per host. There are exactly
+two profiles, rendered by one function (`linuxSandboxBlock`) so the units
+and the module cannot drift apart; each generated definition carries the
+profile comment in its own header.
+
+**SAFE — the default (no flag).** Every axis is set:
+
+| Axis | daemon | UI |
+| --- | --- | --- |
+| `ProtectSystem` | `strict` | `strict` |
+| `PrivateTmp` | `yes` | `yes` |
+| `RestrictAddressFamilies` | `AF_UNIX AF_LOCAL` (unix only) | `AF_UNIX AF_INET AF_INET6` (tsnet needs the network) |
+| `ReadOnlyPaths` | binary dir, `/etc/tsapprove` | binary dir |
+| `ReadWritePaths` | `StateDirectory`/`RuntimeDirectory` + `/var/lib/tsapprove`, `/var/run/tsapprove`, `/var/log` (carve-outs nothing writes to today; kept identical across daemon/UI/module as the one hardening story to audit) | UI state dir (`/var/lib/tsapprove-ui`) |
+
+plus, in both: `UMask=0027`, `ProtectHome`, namespace/tunables/realtime
+restrictions, `NoNewPrivileges` (yes for the UI; **no for the daemon** —
+it is root by design and executes approved commands as root, so the
+sandbox bounds everything *else*), and the mode-pinned directories
+(`RuntimeDirectoryMode=0750`, `StateDirectoryMode=0700`). The socket dir
+mode is security-load-bearing (§1): it must never be `0755`.
+
+**RELAXED — explicit opt-out (`tsapprove setup --relaxed-units`).** For
+hosts where the strict sandbox genuinely breaks the services (old systemd,
+unusual mounts): the four axes above are OFF, each stated explicitly
+(`ProtectSystem=no`, `PrivateTmp=no`, `RestrictAddressFamilies=` empty,
+no path carve-outs), so the decision is a visible line, not an absence.
+**Trade-off, stated in every generated definition and here:** a compromise
+of the (root) daemon then gets full filesystem write and unfiltered socket
+families; what remains is privilege separation, `UMask`, the directory
+modes and `NoNewPrivileges`. The relaxed profile is never the default and
+never selected implicitly; `setup --dry-run` names it when it is in force.
+
+Both profiles are pinned byte-for-byte by golden-file tests
+(`daemon/internal/setup/testdata/*-unit-{safe,relaxed}.service`) and
+structurally validated (section/key=value parse, no duplicate directives)
+on the staged output. These are **generation-side** checks: no systemd
+runs in the test environment, so generated units are valid by construction
+and pinned, but `systemd-analyze verify` on a Linux runner is a CI
+follow-up, not something this host can run.
+
+### NixOS provisioning (TSA-16)
+
+NixOS owns `/etc/systemd/system`, `/etc/passwd` and `/etc/group`
+declaratively: activation regenerates them from the configuration on every
+`nixos-rebuild switch`, so anything setup wrote there imperatively —
+`groupadd`/`useradd`/`usermod`, unit files copied into
+`/etc/systemd/system`, `systemctl enable` — would be clobbered by the next
+rebuild or silently unrecorded. On a NixOS host setup therefore performs
+**no imperative provisioning at all**; it emits a NixOS module instead.
+
+Detection is narrow and total: Linux plus `/etc/os-release` with
+`ID=nixos` (quoted or not; `ID_LIKE` alone does not count), never in a
+`-dev` staging run, never on Darwin. `--dry-run` says so before any real
+run would.
+
+The flow is two-phase, mirroring the module's own header:
+
+1. **Phase 1** (declarative group/account do not exist yet): setup emits
+   the module to `<share>/nixos/tsapprove.nix` and stops — no config, no
+   login, no system mutation. The operator imports it
+   (`imports = [ ./tsapprove.nix ];`), runs `sudo nixos-rebuild switch`,
+   and the group (`users.groups.tsapprove`), the dedicated system account
+   (`users.users.tsapprove-ui`, `isSystemUser = true`) and both services
+   (`systemd.services.tsapprove-daemon` / `-ui`, with the §4 safe/relaxed
+   sandbox translated into `serviceConfig`) now exist declaratively.
+2. **Phase 2** (accounts exist): setup takes the normal path minus every
+   imperative system operation — it writes the config with the resolved
+   numeric gid/uid, hands the state dir to the UI account (the one piece
+   of imperative filesystem work activation does not own), runs the login
+   as that account, and re-emits the module with the derived FQDN/
+   identities baked in. The bootstrap window is **not** opened by setup
+   (the Nix-managed daemon is not restarted yet); after the rebuild and a
+   service restart the operator runs `bootstrap enroll` as usual.
+
+A checked-in, option-shaped copy of the module ships at
+`packaging/nixos/tsapprove.nix` for manual installs; the security-relevant
+shape (0750 runtime dir, 0700 state dirs, `isSystemUser`, both sandbox
+axes) is pinned by the same tests as the generated module. The daemon
+config is never Nix-generated: it holds this host's resolved numeric
+identities and stays setup-written (0600, root) at
+`/etc/tsapprove/config.toml`.
+
 ### First-approver bootstrap (once per host, over SSH)
 
 The console-enrollment ceremony of the previous section assumes someone is standing
@@ -513,7 +599,7 @@ flag parsing so the command argv reaches the executor verbatim:
 | Subcommand | Privilege | What it does |
 | --- | --- | --- |
 | `tsapprove daemon --config <file> [--service] [--dev]` | **root only** (real uid AND effective uid 0; a setuid-style half elevation is refused) | the approval daemon; `--service` additionally refuses to start unless launchd/systemd launched it, so a root shell copy cannot pose as the system service; `--dev` is the unprivileged staging seam for tests |
-| `tsapprove setup [--prefix <dir>] ... [--apply] [--login]` (root-install shape: `tsapprove setup <short-name> --apply` — positional NAME or `--name`, short only) | **root only** (except `--dev --prefix`, which stages into the prefix with no system changes) | idempotent provisioning: config.toml, socket/approver group, dedicated unprivileged UI service account, launchd/systemd service definitions; a short NAME derives everything from the Tailscale login (FQDN from the observed DNS name, stable ID into `host_stable_id`, first approver from the sign-in user; fail-closed on an unattributable identity — explicit `--fqdn`/`--host-stable-id`/`--policy-identities` remain overrides); `--login` (implicit with a short NAME) runs **first** (interactive Tailscale node registration as root into the persistent UI state dir, preserving node identity, and capturing the node's stable ID into the config's `host_stable_id`), then `--apply` performs the system operations through the platform adapter and re-hands the state dir to the UI account; both service registrations are gated (daemon: valid non-zeroed `host_stable_id`; UI: node state present); after a system `--apply` that registered the daemon, setup opens the first-approver bootstrap window itself and prints the five-minute URL (same `bootstrap_begin` path as `bootstrap enroll`; a not-yet-up socket is waited for briefly, an already-sealed window is an idempotent message); service definitions are generated inside the binary — no loose operator-writable payloads |
+| `tsapprove setup [--prefix <dir>] ... [--apply] [--login]` (root-install shape: `tsapprove setup <short-name> --apply` — positional NAME or `--name`, short only) | **root only** (except `--dev --prefix`, which stages into the prefix with no system changes) | idempotent provisioning: config.toml, socket/approver group, dedicated unprivileged UI service account, launchd/systemd service definitions; a short NAME derives everything from the Tailscale login (FQDN from the observed DNS name, stable ID into `host_stable_id`, first approver from the sign-in user; fail-closed on an unattributable identity — explicit `--fqdn`/`--host-stable-id`/`--policy-identities` remain overrides); `--login` (implicit with a short NAME) runs **first** (interactive Tailscale node registration as root into the persistent UI state dir, preserving node identity, and capturing the node's stable ID into the config's `host_stable_id`), then `--apply` performs the system operations through the platform adapter and re-hands the state dir to the UI account; both service registrations are gated (daemon: valid non-zeroed `host_stable_id`; UI: node state present); on Linux the generated units carry the §4 execution-context profile (SAFE by default; `--relaxed-units` drops the sandbox axes with the trade-off stated in each unit), and on NixOS (detected via `/etc/os-release` `ID=nixos`) setup emits a declarative NixOS module instead of imperatively provisioning anything activation would clobber (§4 "NixOS provisioning"); after a system `--apply` that registered the daemon, setup opens the first-approver bootstrap window itself and prints the five-minute URL (same `bootstrap_begin` path as `bootstrap enroll`; a not-yet-up socket is waited for briefly, an already-sealed window is an idempotent message); service definitions are generated inside the binary — no loose operator-writable payloads |
 | `tsapprove sudo [--reason <text>] [-r] -- <argv...>` | **non-root only** (refused with uid 0) | uses `submit_stream` on one authenticated socket connection, writes live command output to the matching stream without status chatter, and returns the command's exit status. stdin and TTY are not forwarded; `result --wait` remains the independent captured-output interface. |
 | `tsapprove ui (tsapprove-ui flags)` | **non-root only** (refused with uid 0) | the tailnet approval page (same wiring as the deprecated `tsapprove-ui`); `--setup` runs the SSH-interactive node registration first |
 | `tsapprove submit / result / pending / ping / audit / bootstrap / config` | client verbs | the old `tsapproved` client verbs unchanged (now also with the short aliases: `-s` socket, `-r` reason, `-i` id, `-w` wait, `-d` cwd, `-c` config); `pending` and the approve verbs stay approver-gated at the socket (§6 table above) |
