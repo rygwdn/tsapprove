@@ -498,30 +498,6 @@ func TestNoIdentityBootstrapIsCapabilityGated(t *testing.T) {
 	}
 }
 
-// TestCredListRequiresExactUIUID pins the UI-only registry reader and keeps
-// requester and root-only management gates independent.
-func TestCredListRequiresExactUIUID(t *testing.T) {
-	e := newTestEnv(t, func(cfg *Config) { cfg.UIUID = 4242 })
-	ui := PeerCred{UID: 4242, GID: 999999}
-	groupPeer := PeerCred{UID: 4243, GID: e.cfg.SocketGID, Groups: []uint32{e.cfg.SocketGID}}
-	other := PeerCred{UID: uint32(os.Getuid()), GID: 999999}
-	if !e.srv.authorizePeer(ui, MethodCredList) {
-		t.Fatal("configured UI UID cannot read the registry needed for UI narrowing")
-	}
-	if e.srv.authorizePeer(groupPeer, MethodCredList) {
-		t.Fatal("socket-group member other than the UI can read the registry")
-	}
-	if e.srv.authorizePeer(other, MethodCredList) {
-		t.Fatal("unrelated peer can read the credential registry")
-	}
-	if !e.srv.authorizePeer(groupPeer, MethodSubmit) || !e.srv.authorizePeer(groupPeer, MethodResult) {
-		t.Fatal("requester methods no longer retain their existing access")
-	}
-	if !e.srv.authorizePeer(rootPeer(), MethodEnrollBegin) || !e.srv.authorizePeer(rootPeer(), MethodBootstrapBegin) {
-		t.Fatal("root-only management methods no longer admit root")
-	}
-}
-
 func mustHex(t *testing.T, s string) []byte {
 	t.Helper()
 	b, err := hex.DecodeString(s)

@@ -80,7 +80,13 @@ func newTestEnv(t *testing.T, mutate func(*Config)) *testEnv {
 	cfg.SweepInterval = time.Hour
 	gid := uint32(os.Getgid())
 	cfg.SocketGID, cfg.ApproverGID = gid, gid
-	cfg.UIUID = 4242
+	// The test process acts as the provisioned UI account: the exact kernel
+	// uid the config names. When run as root, root passes every gate anyway,
+	// so any nonzero uid keeps the config valid.
+	cfg.UIUID = uint32(os.Getuid())
+	if cfg.UIUID == 0 {
+		cfg.UIUID = 59999
+	}
 	cfg.RPID = "approve.example.ts.net"
 	cfg.Origin = "https://approve.example.ts.net"
 	cfg.Policy = core.Policy{RequiredRole: "approver", Identities: []string{"alice"}}
@@ -490,37 +496,70 @@ func TestStoreSignalsApprovalChanges(t *testing.T) {
 	}
 }
 
+// uiMethods is the UI method class: everything the tailnet UI does over the
+// socket. All of it is gated on the exact configured kernel uid.
+var uiMethods = []string{
+	MethodPending, MethodApproveBegin, MethodApprove, MethodDeny,
+	MethodBootstrapClaim, MethodBootstrapFin, MethodCredList, MethodWatch,
+}
+
 func TestPeerAuthorization(t *testing.T) {
 	e := newTestEnv(t, nil)
 	gid := uint32(os.Getgid())
-	other := PeerCred{UID: 4242, GID: gid + 1, Groups: []uint32{gid + 1}}
-	approver := PeerCred{UID: 4242, GID: gid, Groups: []uint32{gid}}
-	root := PeerCred{UID: 0, GID: gid, Groups: []uint32{gid}}
-	cases := []struct {
-		pc     PeerCred
-		method string
-		want   bool
-	}{
-		{other, MethodSubmit, true},
-		{other, MethodResult, true},
-		{other, MethodPending, false},
-		{other, MethodWatch, false},
-		{approver, MethodPending, true},
-		{approver, MethodWatch, true},
-		{approver, MethodApprove, true},
-		{approver, MethodBootstrapClaim, true},
-		{approver, MethodBootstrapFin, true},
-		{approver, MethodEnrollBegin, false},
-		{approver, MethodBootstrapBegin, false},
-		{other, MethodApprove, false},
-		{other, MethodBootstrapClaim, false},
-		{root, MethodEnrollBegin, true},
-		{root, MethodBootstrapBegin, true},
-		{root, MethodApprove, true},
+	// ui: exactly the configured uid, with no group membership at all —
+	// the uid, never a group, is the authority.
+	ui := PeerCred{UID: e.cfg.UIUID, GID: gid + 9}
+	// member: a socket/approver group member that is not the UI account.
+	// Group membership must never reach the UI or admin classes.
+	memberUID := e.cfg.UIUID + 1
+	if memberUID == 0 {
+		memberUID = e.cfg.UIUID - 1
 	}
-	for _, c := range cases {
-		if got := e.srv.authorizePeer(c.pc, c.method); got != c.want {
-			t.Errorf("peer %+v method %s: got %v want %v", c.pc, c.method, got, c.want)
+	member := PeerCred{UID: memberUID, GID: gid, Groups: []uint32{gid}}
+	// stranger: neither the uid nor the groups.
+	strangerUID := uint32(4243)
+	if strangerUID == e.cfg.UIUID || strangerUID == memberUID {
+		strangerUID = 4244
+	}
+	stranger := PeerCred{UID: strangerUID, GID: gid + 1, Groups: []uint32{gid + 1}}
+	root := PeerCred{UID: 0, GID: gid, Groups: []uint32{gid}}
+
+	for _, m := range uiMethods {
+		if !e.srv.authorizePeer(ui, m) {
+			t.Errorf("exact-uid peer denied UI method %s", m)
+		}
+		if e.srv.authorizePeer(member, m) {
+			t.Errorf("group member authorized UI method %s (group membership must never grant it)", m)
+		}
+		if e.srv.authorizePeer(stranger, m) {
+			t.Errorf("stranger authorized UI method %s", m)
+		}
+		if !e.srv.authorizePeer(root, m) {
+			t.Errorf("root denied UI method %s", m)
+		}
+	}
+
+	// Requester class stays open to any peer that reached the socket;
+	// per-record ownership is enforced in handleResult, not here.
+	for _, m := range []string{MethodPing, MethodSubmit, MethodSubmitStream, MethodResult} {
+		for _, pc := range []PeerCred{ui, member, stranger, root} {
+			if !e.srv.authorizePeer(pc, m) {
+				t.Errorf("requester method %s denied to peer %+v", m, pc)
+			}
+		}
+	}
+
+	// Management class stays root-only, distinct from the UI class: even the
+	// exact configured UI uid must not enroll or open the bootstrap window.
+	for _, m := range []string{MethodEnrollBegin, MethodEnrollFinish, MethodBootstrapBegin} {
+		if e.srv.authorizePeer(ui, m) {
+			t.Errorf("UI uid authorized management method %s (root-only)", m)
+		}
+		if e.srv.authorizePeer(member, m) {
+			t.Errorf("group member authorized management method %s (root-only)", m)
+		}
+		if !e.srv.authorizePeer(root, m) {
+			t.Errorf("root denied management method %s", m)
 		}
 	}
 }

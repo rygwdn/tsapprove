@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -346,12 +347,18 @@ func TestHostStableIDIsSHA256OfNodeID(t *testing.T) {
 // (the daemon's own strict parser loads it; every other value is defaulted).
 func writeTestConfig(t *testing.T, socket string) string {
 	t.Helper()
+	// The test process acts as the UI account, exactly like a -dev staged
+	// config: the current kernel uid is the named authority.
+	uiUID := uint32(os.Getuid())
+	if uiUID == 0 {
+		uiUID = 1
+	}
 	path := filepath.Join(t.TempDir(), "config.toml")
 	text := `[daemon]
 socket = "` + socket + `"
 state_dir = "` + t.TempDir() + `"
 host_stable_id = "` + strings.Repeat("1", 64) + `"
-ui_uid = 1
+ui_uid = ` + strconv.FormatUint(uint64(uiUID), 10) + `
 
 [webauthn]
 rp_id = "approve.example.ts.net"

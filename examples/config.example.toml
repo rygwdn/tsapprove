@@ -17,11 +17,12 @@ creds_file = "@PREFIX@/var/lib/tsapprove/creds.json"
 # from the tailnet admin console — never copied from another host.
 host_stable_id = "0000000000000000000000000000000000000000000000000000000000000000"
 
-# Groups (numeric GIDs): the socket is owned by socket_gid (0660), and members
-# of approver_gid may approve/deny over the socket.  Root always passes.
+# Groups are numeric GIDs. socket_gid owns the local socket. approver_gid is
+# accepted for compatibility and grants no UI method authority. Root always
+# passes; UI methods require the exact ui_uid below.
 socket_gid = 20
 approver_gid = 20
-# Exact UID of the unprivileged tsapprove UI service account.
+# Exact kernel-authenticated UID of the unprivileged UI service account.
 ui_uid = 420
 
 ttl_seconds = 300

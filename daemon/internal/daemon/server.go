@@ -432,30 +432,34 @@ func (s *Server) safeHandle(pc PeerCred, req Request) (resp Response) {
 }
 
 // authorizePeer applies the socket's credential gates (SPEC.md §6, §7).  The
-// uid/gid come from the kernel, never from the request.
+// uid/gid come from the kernel, never from the request. Three classes, kept
+// deliberately distinct:
 //
-// cred_list is UI-only: it is the durable registry the tailnet UI reads on
-// every normal-route request to enforce managed-mode narrowing. The kernel
-// peer UID must match the provisioned service account exactly. Requester and
-// approver methods retain their independent gates; enrollment and bootstrap
-// management remain root-only.
+//   - requester methods (ping, submit, submit_stream, result) are open to
+//     every peer that reached the socket; a requester's authority over its
+//     own records is enforced per-record in handleResult (pc.UID), not here;
+//
+//   - UI methods (pending, approve_begin, approve, deny, bootstrap_claim,
+//     bootstrap_finish, cred_list, watch) are gated on the EXACT kernel uid
+//     the config names (daemon.ui_uid) — the one account provisioned to run
+//     the tailnet UI. Group membership (socket or approver gid) never grants
+//     them. Root is preserved so the local CLI (audit, setup) keeps working.
+//
+//   - management methods (enroll_begin, enroll_finish, bootstrap_begin) are
+//     root-only and console-only (SPEC.md §4): even the configured UI uid
+//     must not enroll credentials or open the bootstrap window. The console
+//     part is enforced by only exposing this over the local socket;
+//     bootstrap_begin additionally requires an empty, unsealed registry.
 func (s *Server) authorizePeer(pc PeerCred, method string) bool {
 	root := pc.UID == 0
-	approver := root || pc.InGroup(s.cfg.ApproverGID) || pc.InGroup(s.cfg.SocketGID)
 	switch method {
 	case MethodPing, MethodSubmit, MethodSubmitStream, MethodResult:
 		return true
-	case MethodCredList:
-		return root || (s.cfg.UIUID != 0 && pc.UID == s.cfg.UIUID)
 	case MethodPending, MethodApproveBegin, MethodApprove, MethodDeny,
-		MethodBootstrapClaim, MethodBootstrapFin, MethodWatch:
-		return approver
+		MethodBootstrapClaim, MethodBootstrapFin, MethodCredList, MethodWatch:
+		return root || (s.cfg.UIUID != 0 && pc.UID == s.cfg.UIUID)
 	case MethodEnrollBegin, MethodEnrollFinish,
 		MethodBootstrapBegin:
-		// Enrollment and bootstrap are root-only and console-only (SPEC.md
-		// §4).  The console part is enforced by only exposing this over the
-		// local socket; bootstrap_begin additionally requires an empty,
-		// unsealed registry.
 		return root
 	}
 	return false

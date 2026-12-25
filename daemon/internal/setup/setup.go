@@ -772,9 +772,9 @@ creds_file = "{{.StateDir}}/creds.json"
 # from the tailnet admin console — never copied from another host.
 host_stable_id = "{{.HostStableID}}"
 
-# socket_gid owns the socket (0660); approver_gid gates approval methods.
-# ui_uid is the exact kernel-authenticated UID allowed to read the credential
-# registry for UI admission narrowing. Root retains management access.
+# socket_gid owns the socket (0660). approver_gid is retained for config
+# compatibility; UI methods require exact ui_uid and never group membership.
+# ui_uid is the kernel-authenticated UID of the UI service account.
 socket_gid = {{.SocketGID}}
 approver_gid = {{.ApproverGID}}
 ui_uid = {{.UIUID}}

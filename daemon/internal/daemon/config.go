@@ -33,7 +33,7 @@ type Config struct {
 	SweepInterval   time.Duration
 
 	SocketGID   uint32 // group that owns the socket (root:tsapprove 0660)
-	ApproverGID uint32 // group allowed to approve/deny over the socket
+	ApproverGID uint32 // accepted for compatibility; grants nothing — UI methods are gated on UIUID, never a group
 	UIUID       uint32 // exact kernel-authenticated UI service uid; zero is invalid
 
 	RPID          string
