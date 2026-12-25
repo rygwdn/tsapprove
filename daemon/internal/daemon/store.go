@@ -592,6 +592,16 @@ func (s *Store) Deny(id []byte, identity, device string) (Snapshot, error) {
 	return p.snapshot(), nil
 }
 
+// DispatchAllowed checks the consumed approval deadline immediately before a
+// command is handed to the runner. Approval can be valid when consumed but
+// expire before its asynchronous dispatch begins.
+func (s *Store) DispatchAllowed(id []byte) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p := s.records[hex.EncodeToString(id)]
+	return p != nil && p.Status == core.Consumed && s.clock().Unix() <= p.ExpiresAt
+}
+
 // RecordExecution stores the command outcome and appends the exec audit entry.
 func (s *Store) RecordExecution(id []byte, res ExecResult, runErr error) error {
 	s.mu.Lock()

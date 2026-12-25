@@ -706,7 +706,11 @@ func (s *Server) handleApprove(req Request) Response {
 	if !verdict.Execute {
 		return Response{OK: false, Error: "approval rejected", Reason: verdict.Reason}
 	}
-	go func() { s.execute(id) }()
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		s.execute(id)
+	}()
 	return Response{OK: true, ID: req.ID, Status: core.Consumed.String()}
 }
 
@@ -728,6 +732,12 @@ func (w outputStreamWriter) Write(p []byte) (int, error) {
 func (s *Server) execute(id []byte) {
 	snap, ok := s.store.Result(id, 0)
 	if !ok {
+		return
+	}
+	if !s.store.DispatchAllowed(id) {
+		if err := s.store.RecordExecution(id, ExecResult{ExitCode: -1}, errors.New("approval expired before command dispatch")); err != nil {
+			fmt.Fprintf(os.Stderr, "tsapproved: record expired dispatch %x: %v\n", id, err)
+		}
 		return
 	}
 	var res ExecResult
