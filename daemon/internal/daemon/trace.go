@@ -25,11 +25,21 @@ func OpenTrace(path string, now func() time.Time) (*Trace, error) {
 	if path == "" {
 		return nil, nil
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	if err := ensurePrivateDir(filepath.Dir(path)); err != nil {
 		return nil, err
 	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	f, err := openTrustedFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND)
 	if err != nil {
+		return nil, err
+	}
+	// On a root run the trace must be a root-owned 0600 regular file,
+	// checked on the handle we opened; non-root runs only tighten the mode.
+	if err := checkOpenedPrivateFile(path, f, os.Geteuid()); err != nil {
+		f.Close()
+		return nil, err
+	}
+	if err := f.Chmod(0o600); err != nil {
+		f.Close()
 		return nil, err
 	}
 	if now == nil {

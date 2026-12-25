@@ -362,6 +362,13 @@ func Run(p Plan, ops Ops, login LoginFunc, boot BootstrapFunc, out io.Writer) (*
 		if err := os.MkdirAll(d.path, d.mode); err != nil {
 			return nil, fmt.Errorf("setup: %s: %w", d.path, err)
 		}
+		// TSA-13: a pre-existing loose directory is tightened to its
+		// intended mode (never loosened, never chmodded through a
+		// symlink); the config/state/socket parents are root-owned by
+		// construction and must not be group/world-writable.
+		if err := ensureDirMode(d.path, d.mode); err != nil {
+			return nil, fmt.Errorf("setup: %s: %w", d.path, err)
+		}
 	}
 
 	// ---- 3. provision the UI account before any login. This is the only
@@ -953,9 +960,12 @@ func generatedConfigNeedsUIUID(path string) bool {
 }
 
 // writeIdempotent writes path only when content differs (or the file is
-// missing, or force is set). It returns whether the file was written.
+// missing, or force is set). It returns whether the file was written.  The
+// existing file is opened without following a symlink (TSA-13) and the new
+// content lands atomically (temp in the same directory, fsync, rename), so
+// root setup never writes or chmods through a planted link.
 func writeIdempotent(path, content string, force bool, mode os.FileMode) (bool, error) {
-	old, err := os.ReadFile(path)
+	old, err := readFileNoFollow(path)
 	switch {
 	case err == nil:
 		if string(old) == content {
@@ -969,8 +979,65 @@ func writeIdempotent(path, content string, force bool, mode os.FileMode) (bool, 
 	default:
 		return false, err
 	}
-	if err := os.WriteFile(path, []byte(content), mode); err != nil {
+	if err := writeFileAtomicSetup(path, content, mode); err != nil {
 		return false, err
 	}
 	return true, os.Chmod(path, mode)
+}
+
+// readFileNoFollow reads path without following a symlinked final
+// component, so setup never compares against (or later writes through) a
+// planted link's target.
+func readFileNoFollow(path string) ([]byte, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|flagNoFollow, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return io.ReadAll(f)
+}
+
+// writeFileAtomicSetup writes content to path atomically: a temp file in
+// the same directory (0600), fsync, rename, then fsync the directory; an
+// error from any fsync is a failure.  The final mode is enforced by an
+// fchmod on the temp handle before the rename, so the file never appears
+// with a loose mode.
+func writeFileAtomicSetup(path, content string, mode os.FileMode) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".tmp-*")
+	if err != nil {
+		return err
+	}
+	name := tmp.Name()
+	defer os.Remove(name)
+	if err := tmp.Chmod(mode); err != nil {
+		tmp.Close()
+		return err
+	}
+	if _, err := tmp.WriteString(content); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return fmt.Errorf("fsync %s: %w", name, err)
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(name, path); err != nil {
+		return err
+	}
+	d, err := os.Open(dir)
+	if err != nil {
+		return fmt.Errorf("open %s for fsync: %w", dir, err)
+	}
+	if err := d.Sync(); err != nil {
+		d.Close()
+		return fmt.Errorf("fsync %s: %w", dir, err)
+	}
+	return d.Close()
 }

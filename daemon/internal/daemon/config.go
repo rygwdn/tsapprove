@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -83,25 +84,25 @@ type Config struct {
 // the TSA-06 defensive bounds.
 func DefaultConfig() Config {
 	return Config{
-		TTL:              300 * time.Second,
-		MaxPending:       32,
-		MaxRequestBytes:  1 << 20,
-		MaxOutputBytes:   64 << 10,
-		ExecTimeout:      300 * time.Second,
-		SweepInterval:    time.Second,
-		MaxPendingPerUID: 8,
-		PendingReserve:   4,
+		TTL:               300 * time.Second,
+		MaxPending:        32,
+		MaxRequestBytes:   1 << 20,
+		MaxOutputBytes:    64 << 10,
+		ExecTimeout:       300 * time.Second,
+		SweepInterval:     time.Second,
+		MaxPendingPerUID:  8,
+		PendingReserve:    4,
 		MaxConcurrentExec: 4,
-		MaxConns:         64,
-		MaxWatchers:      32,
-		IdleTimeout:      30 * time.Second,
-		WriteTimeout:     10 * time.Second,
-		ResultTTL:        600 * time.Second,
-		MaxRecords:       256,
-		MaxHistory:       64,
-		AuditMaxBytes:    64 << 20,
-		AuditKeepFiles:   4,
-		RPDisplayName:    "tsapprove",
+		MaxConns:          64,
+		MaxWatchers:       32,
+		IdleTimeout:       30 * time.Second,
+		WriteTimeout:      10 * time.Second,
+		ResultTTL:         600 * time.Second,
+		MaxRecords:        256,
+		MaxHistory:        64,
+		AuditMaxBytes:     64 << 20,
+		AuditKeepFiles:    4,
+		RPDisplayName:     "tsapprove",
 	}
 }
 
@@ -156,14 +157,19 @@ func (c *Config) applyBoundDefaults() {
 // known; a typo is a startup error, never a silently-ignored setting.
 func LoadConfig(path string) (Config, error) {
 	cfg := DefaultConfig()
-	fi, err := os.Stat(path)
+	// Open once, without following a symlinked final component, and check
+	// the handle we actually read (no stat-then-open race).  The config
+	// names the admission policy and trusted uids/gids, so on a root run
+	// it must be a root-owned 0600 regular file (checkPrivateFile).
+	configFile, err := openTrustedFile(path, os.O_RDONLY)
 	if err != nil {
 		return cfg, err
 	}
-	if err := checkPrivateFile(path, fi, os.Geteuid()); err != nil {
+	defer configFile.Close()
+	if err := checkOpenedPrivateFile(path, configFile, os.Geteuid()); err != nil {
 		return cfg, err
 	}
-	kv, err := parseTOMLFile(path)
+	kv, err := parseTOML(configFile, path)
 	if err != nil {
 		return cfg, err
 	}
@@ -341,6 +347,13 @@ func LoadConfig(path string) (Config, error) {
 		}
 		return cfg, fmt.Errorf("config: unknown keys: %s", strings.Join(sorted(unknown), ", "))
 	}
+	// Back-compat: configs written before audit_log existed get the
+	// state-dir default; an explicitly relative audit_log still fails
+	// Validate.  (Validate itself requires a non-empty absolute path, so
+	// a code-built Config cannot silently lose its audit trail.)
+	if cfg.AuditPath == "" && filepath.IsAbs(cfg.StateDir) {
+		cfg.AuditPath = filepath.Join(cfg.StateDir, "audit.log")
+	}
 	if err := cfg.Validate(); err != nil {
 		return cfg, err
 	}
@@ -354,11 +367,20 @@ func LoadConfig(path string) (Config, error) {
 // The check is skipped for unprivileged runs (tests, developer tools), where
 // the file cannot protect a root execution anyway.
 func checkPrivateFile(path string, fi os.FileInfo, euid int) error {
+	if !fi.Mode().IsRegular() {
+		return fmt.Errorf("refusing %s: not a regular file (%s)", path, fi.Mode().Type())
+	}
 	if euid != 0 {
 		return nil
 	}
 	if perm := fi.Mode().Perm(); perm&0o077 != 0 {
 		return fmt.Errorf("refusing %s: accessible by group/other (%04o); want 0600", path, perm)
+	}
+	// A 0600 file owned by a non-root uid is still attacker-writable: its
+	// owner can rewrite the policy (or the credential registry) at will.
+	// A root daemon must only trust root-owned trusted files.
+	if uid, ok := fileOwnerUID(fi); ok && uid != 0 {
+		return fmt.Errorf("refusing %s: owned by uid %d, not root; want root-owned 0600", path, uid)
 	}
 	return nil
 }
@@ -376,6 +398,22 @@ func (c Config) Validate() error {
 	}
 	if !filepath.IsAbs(c.StateDir) {
 		return errors.New("config: daemon.state_dir must be absolute")
+	}
+	// TSA-13: every trusted storage path must be absolute.  A relative
+	// path would silently resolve against the daemon's working directory
+	// (a service manager's cwd, not a trusted storage location), and an
+	// empty audit path would fail late and obscurely at open time.
+	if c.AuditPath == "" {
+		return errors.New("config: daemon.audit_log is required")
+	}
+	if !filepath.IsAbs(c.AuditPath) {
+		return errors.New("config: daemon.audit_log must be absolute")
+	}
+	if c.CredsPath != "" && !filepath.IsAbs(c.CredsPath) {
+		return errors.New("config: daemon.creds_file must be absolute")
+	}
+	if c.TracePath != "" && !filepath.IsAbs(c.TracePath) {
+		return errors.New("config: daemon.trace_file must be absolute")
 	}
 	if len(c.HostStableID) != 32 {
 		return errors.New("config: daemon.host_stable_id is required (32 bytes)")
@@ -434,19 +472,14 @@ func (c Config) Validate() error {
 
 // ---------------------------------------------------------------- TOML subset
 
-// parseTOMLFile parses the small TOML subset the config uses: sections,
+// parseTOML parses the small TOML subset the config uses from an already
+// opened (and, for LoadConfig, already checked) handle: sections,
 // `key = value` with strings, integers, booleans and arrays of strings, `#`
-// comments.  Anything else is an error.
-func parseTOMLFile(path string) (map[string]any, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-
+// comments.  Anything else is an error.  name labels errors with the path.
+func parseTOML(r io.Reader, name string) (map[string]any, error) {
 	out := map[string]any{}
 	section := ""
-	sc := bufio.NewScanner(f)
+	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 64<<10), 1<<20)
 	lineNo := 0
 	for sc.Scan() {
@@ -457,32 +490,32 @@ func parseTOMLFile(path string) (map[string]any, error) {
 		}
 		if strings.HasPrefix(line, "[") {
 			if !strings.HasSuffix(line, "]") || strings.Contains(line, "=") {
-				return nil, fmt.Errorf("%s:%d: malformed section header", path, lineNo)
+				return nil, fmt.Errorf("%s:%d: malformed section header", name, lineNo)
 			}
 			section = strings.TrimSpace(line[1 : len(line)-1])
 			if section == "" || strings.ContainsAny(section, "[]") {
-				return nil, fmt.Errorf("%s:%d: malformed section name", path, lineNo)
+				return nil, fmt.Errorf("%s:%d: malformed section name", name, lineNo)
 			}
 			continue
 		}
 		eq := strings.IndexByte(line, '=')
 		if eq < 0 {
-			return nil, fmt.Errorf("%s:%d: expected key = value", path, lineNo)
+			return nil, fmt.Errorf("%s:%d: expected key = value", name, lineNo)
 		}
 		key := strings.TrimSpace(line[:eq])
 		if key == "" || strings.ContainsAny(key, " .[]\"") {
-			return nil, fmt.Errorf("%s:%d: malformed key %q", path, lineNo, key)
+			return nil, fmt.Errorf("%s:%d: malformed key %q", name, lineNo, key)
 		}
 		v, err := parseTOMLValue(strings.TrimSpace(line[eq+1:]))
 		if err != nil {
-			return nil, fmt.Errorf("%s:%d: %w", path, lineNo, err)
+			return nil, fmt.Errorf("%s:%d: %w", name, lineNo, err)
 		}
 		full := key
 		if section != "" {
 			full = section + "." + key
 		}
 		if _, dup := out[full]; dup {
-			return nil, fmt.Errorf("%s:%d: duplicate key %q", path, lineNo, full)
+			return nil, fmt.Errorf("%s:%d: duplicate key %q", name, lineNo, full)
 		}
 		out[full] = v
 	}

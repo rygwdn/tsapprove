@@ -142,7 +142,7 @@ func (s *Server) Listen() error {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	ln, err := net.Listen("unix", s.cfg.SocketPath)
+	ln, err := listenUnix(s.cfg.SocketPath)
 	if err != nil {
 		return err
 	}
@@ -154,6 +154,27 @@ func (s *Server) Listen() error {
 		if err := os.Chown(s.cfg.SocketPath, 0, int(s.cfg.SocketGID)); err != nil {
 			ln.Close()
 			return err
+		}
+	}
+	// Post-bind verification (TSA-13): the path we are about to serve must
+	// be the socket we just bound, with its final mode and ownership — a
+	// swap in the window between bind and this check means someone else
+	// owns the endpoint the UI will connect to.
+	if fi, err := os.Lstat(s.cfg.SocketPath); err != nil {
+		ln.Close()
+		return err
+	} else if fi.Mode()&os.ModeSocket == 0 {
+		ln.Close()
+		return fmt.Errorf("socket %s was replaced after bind: it is %s, not a socket", s.cfg.SocketPath, fi.Mode().Type())
+	} else if perm := fi.Mode().Perm(); perm != 0o660 {
+		ln.Close()
+		return fmt.Errorf("socket %s has mode %04o after bind; want 0660", s.cfg.SocketPath, perm)
+	} else if os.Geteuid() == 0 {
+		uid, okU := fileOwnerUID(fi)
+		gid, okG := fileOwnerGID(fi)
+		if !okU || uid != 0 || !okG || gid != s.cfg.SocketGID {
+			ln.Close()
+			return fmt.Errorf("socket %s is owned by uid %d gid %d after bind; want root:%d", s.cfg.SocketPath, uid, gid, s.cfg.SocketGID)
 		}
 	}
 	s.ln = ln

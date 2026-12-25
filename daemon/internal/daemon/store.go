@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -180,17 +181,21 @@ func (s *Store) signalChangeLocked() {
 // ---------------------------------------------------------------- credentials
 
 func (s *Store) loadCredentials() error {
-	if fi, err := os.Stat(s.cfg.CredsPath); err == nil {
-		if err := checkPrivateFile(s.cfg.CredsPath, fi, os.Geteuid()); err != nil {
-			return err
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	data, err := os.ReadFile(s.cfg.CredsPath)
+	// Open once without following a symlinked final component and check
+	// the handle we read: the registry binds identities to credential
+	// keys, so on a root run it must be a root-owned 0600 regular file.
+	f, err := openTrustedFile(s.cfg.CredsPath, os.O_RDONLY)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if err := checkOpenedPrivateFile(s.cfg.CredsPath, f, os.Geteuid()); err != nil {
+		return err
+	}
+	data, err := io.ReadAll(f)
 	if err != nil {
 		return err
 	}
@@ -1118,9 +1123,16 @@ func counterFields(sc *SignCountDecision) (signCount, prevSignCount *uint32, cha
 
 func b64(b []byte) string { return base64.StdEncoding.EncodeToString(b) }
 
+// fsyncFailureHook is a test seam (TSA-13): when set, every fsync in
+// writeFileAtomic fails with the hook's error.  Production durability
+// checks always run the real sync — fsync errors are failures, never
+// silently ignored, because a write whose data never reached the disk may
+// vanish (or, worse, resurrect stale content) across a crash.
+var fsyncFailureHook func() error
+
 func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
 	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := ensurePrivateDir(dir); err != nil {
 		return err
 	}
 	tmp, err := os.CreateTemp(dir, ".tmp-*")
@@ -1137,9 +1149,9 @@ func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
 		tmp.Close()
 		return err
 	}
-	if err := tmp.Sync(); err != nil {
+	if err := syncDurability(tmp); err != nil {
 		tmp.Close()
-		return err
+		return fmt.Errorf("fsync %s: %w", name, err)
 	}
 	if err := tmp.Close(); err != nil {
 		return err
@@ -1147,9 +1159,23 @@ func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
 	if err := os.Rename(name, path); err != nil {
 		return err
 	}
-	if d, err := os.Open(dir); err == nil {
-		_ = d.Sync()
-		d.Close()
+	// The rename must be durable too: fsync the parent directory, and
+	// treat an error as a failure rather than best-effort.
+	d, err := os.Open(dir)
+	if err != nil {
+		return fmt.Errorf("open %s for fsync: %w", dir, err)
 	}
-	return nil
+	if err := syncDurability(d); err != nil {
+		d.Close()
+		return fmt.Errorf("fsync %s: %w", dir, err)
+	}
+	return d.Close()
+}
+
+// syncDurability fsyncs f through the (nil in production) failure hook.
+func syncDurability(f *os.File) error {
+	if fsyncFailureHook != nil {
+		return fsyncFailureHook()
+	}
+	return f.Sync()
 }
