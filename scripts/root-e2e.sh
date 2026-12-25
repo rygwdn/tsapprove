@@ -78,8 +78,9 @@ fi
 if [ ! -d "$DAEMON/internal/coregen" ]; then
   # Fresh CI checkout: the Dafny-generated kernel is gitignored, so generate
   # it exactly like the other jobs (daemon/run.sh --build-only). Installing
-  # the pinned Dafny 4.11.0 + .NET 8 here, in-container, mirrors the
-  # setup-dotnet/dafny steps of the test and verify jobs.
+  # the pinned Dafny 4.11.0 + .NET 8 + goimports here, in-container, mirrors
+  # the setup-dotnet/dafny/goimports steps of the test and verify jobs.
+  # (Dafny's Go backend shells out to goimports to fix generated imports.)
   export PATH="/usr/share/dotnet:$PATH"
   if ! command -v dafny >/dev/null; then
     note "installing pinned Dafny 4.11.0"
@@ -94,6 +95,10 @@ if [ ! -d "$DAEMON/internal/coregen" ]; then
     note "installing .NET 8 (channel 8.0, as setup-dotnet 8.0.x in other jobs)"
     curl --fail --location --retry 3 "https://dot.net/v1/dotnet-install.sh" --output "$WORK/dotnet-install.sh" || fail "download dotnet-install"
     bash "$WORK/dotnet-install.sh" --channel 8.0 --install-dir /usr/share/dotnet >/dev/null || fail "install dotnet"
+  fi
+  if ! command -v goimports >/dev/null; then
+    note "installing pinned goimports"
+    go install golang.org/x/tools/cmd/goimports@v0.52.0 || fail "install goimports"
   fi
   bash "$DAEMON/run.sh" --build-only || fail "generate verified kernel (daemon/run.sh --build-only)"
 fi
