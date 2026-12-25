@@ -163,6 +163,7 @@ func TestBootstrapSealSurvivesRestart(t *testing.T) {
 		t.Fatalf("restart webauthn: %v", err)
 	}
 	srv := NewServer(e.cfg, store, wa, e.audit, e.trace, e.clock.Now)
+	defer srv.Close()
 	if resp := srv.handle(rootPeer(), Request{Method: MethodBootstrapBegin}); resp.OK {
 		t.Fatal("bootstrap_begin succeeded after restart")
 	}

@@ -112,8 +112,8 @@ func newTestEnv(t *testing.T, mutate func(*Config)) *testEnv {
 	t.Cleanup(func() {
 		if e.cancel != nil {
 			e.cancel()
-			_ = e.srv.Close()
 		}
+		_ = e.srv.Close()
 		_ = e.audit.Close()
 		_ = e.trace.Close()
 	})
@@ -434,6 +434,81 @@ func TestExpiry(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("no expire audit entry")
+	}
+}
+
+func TestExpiryAtDispatch(t *testing.T) {
+	e := newTestEnv(t, nil)
+	en := e.enroll(t, "alice")
+	sub := e.submit(t, []string{"/bin/echo", "must-not-run"})
+	assertion := e.assertion(t, sub.ID, en, "alice")
+	id, _ := hex.DecodeString(sub.ID)
+	_, verdict, err := e.store.Approve(id, "alice", e.device, en.id, []byte(assertion))
+	if err != nil || !verdict.Execute {
+		t.Fatalf("store approve: verdict=%+v err=%v", verdict, err)
+	}
+	e.clock.Advance(e.cfg.TTL + time.Second)
+	runner := &dispatchTestRunner{}
+	e.store.runner = runner
+	e.srv.execute(id)
+	if runner.called {
+		t.Fatal("runner was called after the approval expired")
+	}
+	snap, _ := e.store.Result(id, 0)
+	if snap.ExitCode == nil || *snap.ExitCode != -1 || snap.RunError != "approval expired before command dispatch" {
+		t.Fatalf("expired dispatch result = %+v", snap)
+	}
+}
+
+type dispatchTestRunner struct {
+	called  bool
+	started chan struct{}
+	release chan struct{}
+}
+
+func (r *dispatchTestRunner) Run([][]byte, string, [][2]string, time.Duration, int) (ExecResult, error) {
+	r.called = true
+	if r.started != nil {
+		close(r.started)
+		<-r.release
+	}
+	return ExecResult{ExitCode: 0}, nil
+}
+
+func TestCloseWaitsForDispatchedCommand(t *testing.T) {
+	e := newTestEnv(t, nil)
+	en := e.enroll(t, "alice")
+	sub := e.submit(t, []string{"/bin/echo", "finish"})
+	runner := &dispatchTestRunner{started: make(chan struct{}), release: make(chan struct{})}
+	e.store.runner = runner
+	if err := e.srv.Listen(); err != nil {
+		t.Fatal(err)
+	}
+	if resp := e.approve(t, sub.ID, en, "alice", e.assertion(t, sub.ID, en, "alice")); !resp.OK {
+		t.Fatalf("approve: %s", resp.Error)
+	}
+	select {
+	case <-runner.started:
+	case <-time.After(time.Second):
+		t.Fatal("runner did not start")
+	}
+	closed := make(chan struct{})
+	go func() { _ = e.srv.Close(); close(closed) }()
+	select {
+	case <-closed:
+		t.Fatal("Close returned before the command finished")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(runner.release)
+	select {
+	case <-closed:
+	case <-time.After(time.Second):
+		t.Fatal("Close did not return after the command finished")
+	}
+	id, _ := hex.DecodeString(sub.ID)
+	snap, _ := e.store.Result(id, 0)
+	if snap.ExitCode == nil || *snap.ExitCode != 0 {
+		t.Fatalf("execution result not recorded before Close returned: %+v", snap)
 	}
 }
 

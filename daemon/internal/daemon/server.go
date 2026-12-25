@@ -142,23 +142,37 @@ func (s *Server) Listen() error {
 	return nil
 }
 
-// Serve accepts connections until Close.
+// Serve accepts connections until Close or the context is cancelled.
+// Cancellation closes the listener so Accept unblocks and the accept loop
+// exits; Close remains the owner of socket removal and the handler drain.
+// Without this, a cancelled context only stopped the sweep loop and the
+// accept loop ran forever, since Close is only reached after Serve returns.
 func (s *Server) Serve(ctx context.Context) error {
 	if s.ln == nil {
 		if err := s.Listen(); err != nil {
 			return err
 		}
 	}
-	s.wg.Add(1)
+	s.wg.Add(2)
 	go func() {
 		defer s.wg.Done()
 		s.sweepLoop(ctx)
+	}()
+	go func() {
+		defer s.wg.Done()
+		select {
+		case <-ctx.Done():
+			_ = s.ln.Close()
+		case <-s.closed:
+		}
 	}()
 	for {
 		conn, err := s.ln.Accept()
 		if err != nil {
 			select {
 			case <-s.closed:
+				return nil
+			case <-ctx.Done():
 				return nil
 			default:
 				return err
@@ -172,13 +186,18 @@ func (s *Server) Serve(ctx context.Context) error {
 	}
 }
 
-// Close stops accepting, removes the socket, and waits for handlers.
+// Close stops accepting, removes the socket, and waits for handlers and
+// in-flight executions.  A listener already closed by context cancellation
+// (Serve's shutdown path) is not an error: Close still owns socket removal
+// and the drain.
 func (s *Server) Close() error {
 	var err error
 	s.once.Do(func() {
 		close(s.closed)
 		if s.ln != nil {
-			err = s.ln.Close()
+			if lerr := s.ln.Close(); lerr != nil && !errors.Is(lerr, net.ErrClosed) {
+				err = lerr
+			}
 			_ = os.Remove(s.cfg.SocketPath)
 		}
 		s.wg.Wait()
@@ -366,18 +385,48 @@ func (s *Server) submitStreamConn(pc PeerCred, req Request, conn *net.UnixConn, 
 		return
 	}
 	for {
-		snap, ok := s.store.Result(id, 30*time.Second)
+		snap, ok := s.store.Result(id, 0)
 		if !ok {
 			_ = sink.write(errResponse("no such approval"))
 			return
 		}
-		if snap.Status == core.Pending {
-			continue
+		if streamHasResult(snap) {
+			_ = sink.write(streamTerminalFrame(resp.ID, snap))
+			return
 		}
-		terminal := Response{Frame: "terminal", OK: true, ID: resp.ID, Status: snap.Status.String(), ExitCode: snap.ExitCode, Truncated: snap.Truncated, TimedOut: snap.TimedOut, Error: snap.RunError}
-		_ = sink.write(terminal)
-		return
+		done, ok := s.store.WaitDone(id)
+		if !ok {
+			_ = sink.write(errResponse("no such approval"))
+			return
+		}
+		select {
+		case <-done:
+		case <-s.closed:
+			// Shutdown must not hang on a stream whose outcome is still
+			// open, but a result that already completed is delivered
+			// rather than dropped.
+			if final, ok := s.store.Result(id, 0); ok && streamHasResult(final) {
+				_ = sink.write(streamTerminalFrame(resp.ID, final))
+			}
+			return
+		}
 	}
+}
+
+// streamHasResult reports whether a snapshot ends a streaming connection:
+// a decision that finishes the record without execution (denied, expired),
+// or a consumed record whose execution outcome has been recorded.  Consumed
+// alone is not terminal — the command result may still be pending, and a
+// terminal frame is the client's last frame on this connection.
+func streamHasResult(snap Snapshot) bool {
+	if snap.Status == core.Denied || snap.Status == core.Expired {
+		return true
+	}
+	return snap.Status == core.Consumed && snap.ExitCode != nil
+}
+
+func streamTerminalFrame(idHex string, snap Snapshot) Response {
+	return Response{Frame: "terminal", OK: true, ID: idHex, Status: snap.Status.String(), ExitCode: snap.ExitCode, Truncated: snap.Truncated, TimedOut: snap.TimedOut, Error: snap.RunError}
 }
 
 func writeResponse(w *bufio.Writer, resp Response) error {
@@ -706,7 +755,11 @@ func (s *Server) handleApprove(req Request) Response {
 	if !verdict.Execute {
 		return Response{OK: false, Error: "approval rejected", Reason: verdict.Reason}
 	}
-	go func() { s.execute(id) }()
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		s.execute(id)
+	}()
 	return Response{OK: true, ID: req.ID, Status: core.Consumed.String()}
 }
 
@@ -728,6 +781,12 @@ func (w outputStreamWriter) Write(p []byte) (int, error) {
 func (s *Server) execute(id []byte) {
 	snap, ok := s.store.Result(id, 0)
 	if !ok {
+		return
+	}
+	if !s.store.DispatchAllowed(id) {
+		if err := s.store.RecordExecution(id, ExecResult{ExitCode: -1}, errors.New("approval expired before command dispatch")); err != nil {
+			fmt.Fprintf(os.Stderr, "tsapproved: record expired dispatch %x: %v\n", id, err)
+		}
 		return
 	}
 	var res ExecResult
