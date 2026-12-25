@@ -617,7 +617,7 @@ func (s *Store) SubmitStreaming(argv [][]byte, cwd, reason string, requesterUID 
 	}
 	s.traceEvent("submit", map[string]any{
 		"id": hex.EncodeToString(id), "challenge": hex.EncodeToString(p.Challenge),
-		"expires": p.ExpiresAt, "now": now.Unix(),
+		"expires": p.ExpiresAt, "now": now.Unix(), "executable": string(argv[0]),
 	})
 	s.signalChangeLocked()
 	return p.snapshot(), nil
@@ -800,7 +800,7 @@ func (s *Store) RecordExecution(id []byte, res ExecResult, runErr error) error {
 		return err
 	}
 	finishLocked(p, s.clock())
-	s.traceEvent("execute", map[string]any{"id": key, "exit": code, "timed_out": res.TimedOut})
+	s.traceEvent("execute", map[string]any{"id": key, "exit": code, "timed_out": res.TimedOut, "executable": string(p.Argv[0]), "principal": "root"})
 	s.signalChangeLocked()
 	return nil
 }

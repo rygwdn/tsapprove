@@ -15,15 +15,49 @@ func scenarioEvents() []Event {
 	const t0 = 1700000000
 	return []Event{
 		{Seq: 0, Event: "bootstrap_begin", Now: t0, Identity: "alice"},
-		{Seq: 1, Event: "bootstrap_claim", Now: t0, Identity: "alice", Device: "dev-a"},
+		{Seq: 1, Event: "bootstrap_claim", Now: t0, Identity: "alice", Device: "dev-a", ClaimVerified: true},
 		{Seq: 2, Event: "bootstrap_finish", Now: t0, Cred: "cred-a", Identity: "alice", Device: "dev-a"},
-		{Seq: 3, Event: "submit", Now: t0, ID: "id-a", Challenge: "ch-a", Expires: t0 + TTL},
-		{Seq: 4, Event: "approve", Now: t0, ID: "id-a", Cred: "cred-a", Identity: "alice", Device: "dev-a", Challenge: "ch-a"},
-		{Seq: 5, Event: "execute", Now: t0, ID: "id-a"},
+		{Seq: 3, Event: "authorize", Now: t0, Identity: "alice"},
+		{Seq: 4, Event: "submit", Now: t0, ID: "id-a", Challenge: "ch-a", Expires: t0 + TTL},
+		{Seq: 5, Event: "verified", Now: t0, ID: "id-a", Cred: "cred-a", Device: "dev-a", Challenge: "ch-a"},
+		{Seq: 6, Event: "approve", Now: t0, ID: "id-a", Cred: "cred-a", Identity: "alice", Device: "dev-a", Challenge: "ch-a"},
+		{Seq: 7, Event: "execute", Now: t0, ID: "id-a"},
 		{Seq: 6, Event: "submit", Now: t0, ID: "id-b", Challenge: "ch-b", Expires: t0 + TTL},
 		{Seq: 7, Event: "expire", Now: t0 + 5, ID: "id-b"},
 		{Seq: 8, Event: "submit", Now: t0 + 5, ID: "id-c", Challenge: "ch-c", Expires: t0 + 8},
 		{Seq: 9, Event: "deny", Now: t0 + 5, ID: "id-c", Identity: "alice", Device: "dev-a"},
+	}
+}
+
+func TestReplayRequiresObservedAdmission(t *testing.T) {
+	events := scenarioEvents()
+	// A successful approval cannot be used to invent a missing admission fact.
+	filtered := make([]Event, 0, len(events))
+	for _, ev := range events {
+		if ev.Event != "authorize" {
+			filtered = append(filtered, ev)
+		}
+	}
+	if _, err := Replay(filtered); err == nil {
+		t.Fatal("Replay accepted approval without an independently observed admission")
+	}
+}
+
+func TestReplayRejectsClockBeyondBound(t *testing.T) {
+	events := []Event{{Event: "submit", Now: 1700000000, ID: "id-a", Challenge: "ch-a", Expires: 1700000003},
+		{Event: "deny", Now: 1700000000 + MaxNow + 1, ID: "id-a"}}
+	if _, err := Replay(events); err == nil {
+		t.Fatal("Replay silently capped an observed timestamp beyond the model horizon")
+	}
+}
+
+func TestReplayRejectsForgedBootstrapClaim(t *testing.T) {
+	events := []Event{
+		{Event: "bootstrap_begin", Now: 1700000000, Expires: 1700000003},
+		{Event: "bootstrap_claim", Now: 1700000001, Expires: 1700000003, Identity: "alice", Device: "dev-a", Key: "wrong"},
+	}
+	if _, err := Replay(events); err == nil {
+		t.Fatal("Replay accepted bootstrap claim without matching observed key")
 	}
 }
 
@@ -50,6 +84,114 @@ func TestReplayScenario(t *testing.T) {
 	}
 	if !last.Consumed[0] || !last.PrevConsumed[0] {
 		t.Fatal("prevConsumed is not the pre-action consumed set")
+	}
+	// TSA-07 shadows: every decision and execution is audited, the approval
+	// consumed a live verification, and the execution spawned the statement's
+	// executable as root within its spawn deadline.
+	for _, id := range []int{0, 1, 2} {
+		if !last.Audited[id] {
+			t.Fatalf("id %d is not audited", id)
+		}
+	}
+	if !last.ApprovedVerified[0] || len(last.LiveVerify) != 0 {
+		t.Fatal("the approval did not consume the live verification")
+	}
+	if last.SpawnedBy[0] != "root" || last.SpawnedRef[0] != "e0" || last.ExecRefOf[0] != "e0" {
+		t.Fatalf("execution shadow is wrong: %+v", last)
+	}
+	if last.SpawnDeadlineOf[0] != 2 || last.ExecutedAt[0] > last.SpawnDeadlineOf[0] {
+		t.Fatalf("spawn deadline is wrong: %+v", last)
+	}
+	if !last.ClaimKeyOK || !last.ClaimFresh || last.ClaimIdentity != "alice" || last.ClaimDevice != "d1" {
+		t.Fatalf("bootstrap claim shadow is wrong: %+v", last)
+	}
+	if last.ClaimsIssued != 1 {
+		t.Fatalf("claimsIssued = %d, want exactly one claim", last.ClaimsIssued)
+	}
+}
+
+func TestReplayRejectsUnverifiedApprove(t *testing.T) {
+	events := []Event{
+		{Event: "enroll_begin", Now: 0, Identity: "alice"},
+		{Event: "enroll", Now: 0, Cred: "cred-a", Identity: "alice", Device: "dev-a"},
+		{Event: "authorize", Now: 0, Identity: "alice"},
+		{Event: "submit", Now: 0, ID: "id-a", Challenge: "ch-a", Expires: 3},
+		{Event: "approve", Now: 0, ID: "id-a", Cred: "cred-a", Identity: "alice", Device: "dev-a", Challenge: "ch-a"},
+	}
+	if _, err := Replay(events); err == nil {
+		t.Fatal("Replay accepted an approval with no verified assertion")
+	}
+}
+
+func TestReplayRejectsApproveCredentialMismatch(t *testing.T) {
+	const t0 = 1700000000
+	events := []Event{
+		{Event: "enroll_begin", Now: t0, Identity: "alice"},
+		{Event: "enroll", Now: t0, Cred: "cred-a", Identity: "alice", Device: "dev-a"},
+		{Event: "enroll", Now: t0, Cred: "cred-b", Identity: "bob", Device: "dev-a"},
+		{Event: "authorize", Now: t0, Identity: "alice"},
+		{Event: "authorize", Now: t0, Identity: "bob"},
+		{Event: "submit", Now: t0, ID: "id-a", Challenge: "ch-a", Expires: t0 + TTL},
+		{Event: "verified", Now: t0, ID: "id-a", Cred: "cred-a", Device: "dev-a", Challenge: "ch-a"},
+		{Event: "approve", Now: t0, ID: "id-a", Cred: "cred-b", Identity: "bob", Device: "dev-a", Challenge: "ch-a"},
+	}
+	if _, err := Replay(events); err == nil {
+		t.Fatal("Replay accepted a decision by a credential that never verified")
+	}
+}
+
+func TestReplayRejectsSpawnDeadlineMiss(t *testing.T) {
+	const t0 = 1700000000
+	events := append(scenarioEvents()[:7],
+		Event{Event: "execute", Now: t0 + 3, ID: "id-a", Executable: "/bin/true"},
+	)
+	if _, err := Replay(events); err == nil {
+		t.Fatal("Replay accepted an execution past its spawn deadline")
+	}
+}
+
+func TestReplayRejectsExecRefMismatch(t *testing.T) {
+	const t0 = 1700000000
+	events := append(scenarioEvents()[:7],
+		Event{Event: "execute", Now: t0, ID: "id-a", Executable: "/usr/bin/other"},
+	)
+	if _, err := Replay(events); err == nil {
+		t.Fatal("Replay accepted an execution of a different executable than the statement named")
+	}
+}
+
+func TestReplayRejectsClaimPairMismatch(t *testing.T) {
+	const t0 = 1700000000
+	events := []Event{
+		{Event: "bootstrap_begin", Now: t0},
+		{Event: "bootstrap_claim", Now: t0, Identity: "alice", Device: "dev-a", ClaimVerified: true},
+		{Event: "bootstrap_finish", Now: t0, Cred: "cred-a", Identity: "bob", Device: "dev-a"},
+	}
+	if _, err := Replay(events); err == nil {
+		t.Fatal("Replay accepted a bootstrap enrollment for a pair that never claimed")
+	}
+}
+
+func TestReplayRejectsExpiredClaim(t *testing.T) {
+	const t0 = 1700000000
+	events := []Event{
+		{Event: "bootstrap_begin", Now: t0, Expires: t0 + 300},
+		{Event: "bootstrap_claim", Now: t0 + 5, Expires: t0 + 3, Identity: "alice", Device: "dev-a", ClaimVerified: true},
+	}
+	if _, err := Replay(events); err == nil {
+		t.Fatal("Replay accepted a bootstrap claim after the observed window deadline")
+	}
+}
+
+func TestReplayRejectsSecondClaim(t *testing.T) {
+	const t0 = 1700000000
+	events := []Event{
+		{Event: "bootstrap_begin", Now: t0},
+		{Event: "bootstrap_claim", Now: t0, Identity: "alice", Device: "dev-a", ClaimVerified: true},
+		{Event: "bootstrap_claim", Now: t0, Identity: "bob", Device: "dev-b", ClaimVerified: true},
+	}
+	if _, err := Replay(events); err == nil {
+		t.Fatal("Replay accepted a second claim on the same window")
 	}
 }
 
@@ -104,9 +246,9 @@ func TestRenderTLA(t *testing.T) {
 	}
 	for _, want := range []string{
 		"---- MODULE TraceCheck ----", "EXTENDS tsapprove", "VARIABLE", "@type: Int", "  pos",
-		"Init ==", "/\\ init", "/\\ records = State1.records",
-		"Next ==", "/\\ approve(0, \"c1\", \"h0\", \"d1\")", "/\\ pos' = 2", "/\\ records' = State2.records",
-		"End ==", "/\\ inv_s1", "/\\ inv_s9", "/\\ inv_audit_append",
+		"Init ==", "/\\ init", "/\\ records = State1_records",
+		"Next ==", "/\\ approve(0)", "/\\ verifyAssertion(0, \"c1\", \"h0\", \"d1\")", "/\\ pos' = 2", "/\\ records' = State2_records",
+		"End ==", "/\\ inv_s1", "/\\ inv_s9", "/\\ inv_audit_append", "State1_records ==", "State1_now ==", "State2_records ==",
 	} {
 		if !strings.Contains(mod, want) {
 			t.Errorf("rendered module lacks %q", want)

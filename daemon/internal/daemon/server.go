@@ -830,6 +830,9 @@ func (s *Server) checkApprover(identity, device string) error {
 	}
 	for _, c := range s.store.ListCredentials() {
 		if c.BoundIdentity == identity && c.BoundDevice == device {
+			if s.trace != nil {
+				s.trace.Event("authorize", map[string]any{"identity": identity, "source": "credential"})
+			}
 			return nil
 		}
 	}
@@ -937,6 +940,9 @@ func (s *Server) handleApprove(req Request) Response {
 	// lock key rather than to the library's current implementation.
 	if !bytes.Equal(claimed, cred.ID) {
 		return errResponse("assertion rejected: credential id mismatch")
+	}
+	if s.trace != nil {
+		s.trace.Event("verified", map[string]any{"id": req.ID, "cred": hex.EncodeToString(cred.ID), "identity": req.Identity, "device": req.Device, "challenge": hex.EncodeToString(snap.Challenge)})
 	}
 	// Bound concurrent executions (TSA-06): the capacity is taken before
 	// the record is consumed, so an approval is never accepted and then
@@ -1246,7 +1252,7 @@ func (s *Server) handleBootstrapClaim(req Request) Response {
 		return errResponse("internal error")
 	}
 	if s.trace != nil {
-		s.trace.Event("bootstrap_claim", map[string]any{"expires": bs.expires.Unix()})
+		s.trace.Event("bootstrap_claim", map[string]any{"expires": bs.expires.Unix(), "identity": req.Identity, "device": req.Device, "claim_verified": true})
 	}
 	return Response{OK: true, PublicKey: rawOpts, ExpiresAt: bs.expires.Unix()}
 }

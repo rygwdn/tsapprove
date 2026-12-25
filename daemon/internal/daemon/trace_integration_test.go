@@ -165,13 +165,20 @@ func findTool(t *testing.T, env, fallback string) string {
 	if v := os.Getenv(env); v != "" {
 		return v
 	}
-	if fallback == "" {
-		t.Skipf("%s is not set and no default was found", env)
+	if fallback != "" {
+		if _, err := os.Stat(fallback); err == nil {
+			return fallback
+		}
 	}
-	if _, err := os.Stat(fallback); err != nil {
-		t.Skipf("%s not found at %s", env, fallback)
+	name := strings.ToLower(env)
+	if env == "APALACHE" {
+		name = "apalache-mc"
 	}
-	return fallback
+	if v, err := exec.LookPath(name); err == nil {
+		return v
+	}
+	t.Skipf("%s is not set and was not found via fallback %q or PATH", env, fallback)
+	return ""
 }
 
 func firstGlob(t *testing.T, pattern string) string {
@@ -185,7 +192,9 @@ func firstGlob(t *testing.T, pattern string) string {
 
 func runTool(t *testing.T, dir, name string, args ...string) (string, error) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	// Apalache's type checker alone can take several minutes on the full
+	// model (39 variables), so the tool budget is generous.
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Dir = dir
