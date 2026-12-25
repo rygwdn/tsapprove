@@ -32,6 +32,10 @@ type pushSubscription struct {
 	Identity  string   `json:"identity,omitempty"`
 	Device    string   `json:"device,omitempty"`
 	CreatedAt string   `json:"created_at,omitempty"`
+	// ExpirationTime is what PushSubscription.toJSON() emits; accepted so
+	// strict decoding does not reject a real browser subscription, and
+	// otherwise unused (the store keeps its own bookkeeping).
+	ExpirationTime *int64 `json:"expirationTime,omitempty"`
 }
 
 type pushState struct {
@@ -422,8 +426,7 @@ func (h *Handler) handlePushSubscribe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var sub pushSubscription
-	if err := json.Unmarshal(body, &sub); err != nil {
-		http.Error(w, "malformed subscription", http.StatusBadRequest)
+	if !decodeStrictJSONBody(w, body, &sub) {
 		return
 	}
 	if !strings.HasPrefix(sub.Endpoint, "https://") || len(sub.Endpoint) > 2048 ||

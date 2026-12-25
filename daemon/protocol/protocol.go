@@ -50,3 +50,13 @@ const (
 func DecodeRequest(line []byte) (Request, error) {
 	return daemon.DecodeRequest(line)
 }
+
+// CheckNoDuplicateKeys validates a JSON value's structure the way the
+// daemon's strict decoder does (TSA-15): duplicate keys — exact or
+// case-folded — and nesting deeper than the bound are rejected.
+func CheckNoDuplicateKeys(data []byte) error {
+	return daemon.CheckNoDuplicateKeys(data)
+}
+
+// MaxLineLen is the parser's bound on one request line (TSA-15).
+const MaxLineLen = daemon.MaxLineLen

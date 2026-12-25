@@ -1044,6 +1044,14 @@ func FuzzProtocolLine(f *testing.F) {
 	f.Add([]byte(`{"method":"ping"}`))
 	f.Add([]byte(`{"method":"submit","argv":["/bin/echo"],"cwd":"/tmp"}`))
 	f.Add([]byte(`{"method":"approve","id":"00","identity":"a","assertion":"{}"}`))
+	// TSA-15 hardening seeds: each must be rejected, not crash, not panic.
+	f.Add([]byte("{\"method\":\"ping\",\"identity\":\"a\x00b\"}"))                                         // raw NUL
+	f.Add([]byte("{\"method\":\"ping\",\"identity\":\"a	b\"}"))                                            // raw control byte
+	f.Add([]byte(`{"method":"ping","method":"submit"}`))                                                   // duplicate key
+	f.Add([]byte(`{"method":"ping","METHOD":"submit"}`))                                                   // case-folded duplicate
+	f.Add([]byte(`{"method":"ping","bogus":true}`))                                                        // unknown field
+	f.Add([]byte(`{"method":"ping","reason":"\ud800"}`))                                                   // lone surrogate
+	f.Add([]byte("{\"method\":\"ping\",\"reason\":\"" + string(bytes.Repeat([]byte("A"), 1<<20)) + "\"}")) // overlong line
 	f.Fuzz(func(t *testing.T, line []byte) {
 		if len(line) > 1<<16 {
 			return

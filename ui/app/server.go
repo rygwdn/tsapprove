@@ -114,8 +114,8 @@ func (h *Handler) Mux() http.Handler {
 	// rendered server-side, never logged, and only forwarded to the daemon
 	// over the local socket.  Without a fragment the page offers nothing.
 	mux.Handle("GET /bootstrap", h.gateBootstrap(http.HandlerFunc(h.handleBootstrapPage)))
-	mux.Handle("POST /bootstrap/claim", h.gateBootstrap(http.HandlerFunc(h.handleBootstrapClaim)))
-	mux.Handle("POST /bootstrap/finish", h.gateBootstrap(http.HandlerFunc(h.handleBootstrapFinish)))
+	mux.Handle("POST /bootstrap/claim", h.gateBootstrap(h.csrfCheck(http.HandlerFunc(h.handleBootstrapClaim))))
+	mux.Handle("POST /bootstrap/finish", h.gateBootstrap(h.csrfCheck(http.HandlerFunc(h.handleBootstrapFinish))))
 
 	// Static assets and the PWA shell serve both route classes; they carry
 	// no record data, so the bootstrap class's capability gate is the
@@ -125,13 +125,13 @@ func (h *Handler) Mux() http.Handler {
 
 	mux.Handle("GET /{$}", h.gateNarrowed(http.HandlerFunc(h.handleIndex)))
 	mux.Handle("GET /push/key", h.gateNarrowed(http.HandlerFunc(h.handlePushKey)))
-	mux.Handle("POST /push/subscribe", h.gateNarrowed(http.HandlerFunc(h.handlePushSubscribe)))
+	mux.Handle("POST /push/subscribe", h.gateNarrowed(h.csrfCheck(http.HandlerFunc(h.handlePushSubscribe))))
 	mux.Handle("GET /events", h.gateNarrowed(http.HandlerFunc(h.handleEvents)))
 
 	mux.Handle("GET /a/{id}", h.gateNarrowed(http.HandlerFunc(h.handleApprovalPage)))
-	mux.Handle("POST /a/{id}/begin", h.gateNarrowed(http.HandlerFunc(h.handleBegin)))
-	mux.Handle("POST /a/{id}/assert", h.gateNarrowed(http.HandlerFunc(h.handleAssert)))
-	mux.Handle("POST /a/{id}/deny", h.gateNarrowed(http.HandlerFunc(h.handleDeny)))
+	mux.Handle("POST /a/{id}/begin", h.gateNarrowed(h.csrfCheck(http.HandlerFunc(h.handleBegin))))
+	mux.Handle("POST /a/{id}/assert", h.gateNarrowed(h.csrfCheck(http.HandlerFunc(h.handleAssert))))
+	mux.Handle("POST /a/{id}/deny", h.gateNarrowed(h.csrfCheck(http.HandlerFunc(h.handleDeny))))
 
 	static := http.FileServer(http.FS(staticSub))
 	mux.Handle("GET /static/", h.gateBootstrap(http.StripPrefix("/static/", cacheStatic(static))))
@@ -139,6 +139,82 @@ func (h *Handler) Mux() http.Handler {
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) { http.NotFound(w, r) })
 
 	return h.securityHeaders(h.limitConc(h.identify(mux)))
+}
+
+// csrfHeader is the custom header every state-changing UI request must
+// carry (TSA-15). A cross-site HTML form or simple fetch cannot set a
+// custom header without triggering a CORS preflight, and this server
+// never answers a preflight cross-origin — so its presence proves the
+// request was scripted by our own origin. The value is irrelevant beyond
+// presence; "1" is what the pages send.
+const csrfHeader = "X-Tsapprove-Request"
+
+// csrfCheck is CSRF protection for every state-changing route (TSA-15).
+// The UI's authority is ambient (the tailnet peer's source address) and
+// there are no cookies, so the classic drive-by is a cross-site browser
+// POST from a page the admitted operator happens to visit. Defenses, all
+// fail-closed:
+//
+//  1. the custom X-Tsapprove-Request header must be present — a
+//     cross-site form/simple request cannot set it without a preflight
+//     this server never grants; OR, for the no-JS deny form (a plain
+//     <form method=post> cannot set headers), BOTH Sec-Fetch-Site:
+//     same-origin AND an Origin exactly equal to this host's origin;
+//  2. whenever an Origin header is present it must equal this host's
+//     origin exactly (cfg.Origin()) — a mismatched Origin is refused
+//     even with the custom header;
+//  3. whenever Sec-Fetch-Site is present it must be "same-origin".
+//
+// Safe methods are never wrapped by this in Mux, but the check also
+// passes them through untouched so a future route cannot forget.
+func (h *Handler) csrfCheck(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet, http.MethodHead, http.MethodOptions:
+			next.ServeHTTP(w, r)
+			return
+		}
+		origin := r.Header.Get("Origin")
+		fetchSite := r.Header.Get("Sec-Fetch-Site")
+		if origin != "" && origin != h.cfg.Origin() {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		if fetchSite != "" && fetchSite != "same-origin" {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		hasHeader := r.Header.Get(csrfHeader) != ""
+		sameOriginForm := fetchSite == "same-origin" && origin == h.cfg.Origin()
+		if !hasHeader && !sameOriginForm {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// decodeStrictJSONBody decodes one UI request body with the same strictness
+// as the daemon's wire decoder (TSA-15): duplicate keys — exact or
+// case-folded — and unknown fields are rejected with 400 before any field
+// reaches a handler, and trailing data after the object is rejected too.
+// It returns false when it has already written the error response.
+func decodeStrictJSONBody(w http.ResponseWriter, body []byte, v any) bool {
+	if err := protocol.CheckNoDuplicateKeys(body); err != nil {
+		http.Error(w, "malformed request body", http.StatusBadRequest)
+		return false
+	}
+	dec := json.NewDecoder(strings.NewReader(string(body)))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil {
+		http.Error(w, "malformed request body", http.StatusBadRequest)
+		return false
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		http.Error(w, "malformed request body", http.StatusBadRequest)
+		return false
+	}
+	return true
 }
 
 // limitConc admits at most MaxHandlers requests at once; beyond that it
@@ -397,7 +473,7 @@ func (h *Handler) handleApprovalPage(w http.ResponseWriter, r *http.Request) {
 	data := approvalData{
 		ID: p.ID, Rendered: p.Rendered, Challenge: p.Challenge,
 		Hostname: h.cfg.FQDN, Requester: requesterName(p.RequesterUID),
-		Issued: formatMoment(p.IssuedAt, time.Now()),
+		Issued:  formatMoment(p.IssuedAt, time.Now()),
 		Expires: formatMoment(p.ExpiresAt, time.Now()),
 	}
 	h.render(w, "approval.html", data)
@@ -493,8 +569,7 @@ func (h *Handler) handleBootstrapClaim(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req bootstrapClaimBody
-	if err := json.Unmarshal(body, &req); err != nil {
-		http.Error(w, "malformed request body", http.StatusBadRequest)
+	if !decodeStrictJSONBody(w, body, &req) {
 		return
 	}
 	opts, err := h.client.BootstrapClaim(req.Key, peer.LoginName, peer.StableID)
@@ -531,8 +606,7 @@ func (h *Handler) handleBootstrapFinish(w http.ResponseWriter, r *http.Request) 
 		Key        string          `json:"key"`
 		Credential json.RawMessage `json:"credential"`
 	}
-	if err := json.Unmarshal(body, &req); err != nil {
-		http.Error(w, "malformed request body", http.StatusBadRequest)
+	if !decodeStrictJSONBody(w, body, &req) {
 		return
 	}
 	resp, err := h.client.BootstrapFinish(req.Key, peer.LoginName, peer.StableID, req.Credential)
