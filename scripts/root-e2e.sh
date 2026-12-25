@@ -71,7 +71,9 @@ step "packages (systemd-analyze) and verified kernel (coregen)"
 if ! command -v systemd-analyze >/dev/null || [ ! -d "$DAEMON/internal/coregen" ]; then
   note "installing systemd/unzip/curl via apt (container only)"
   apt-get update -qq || fail "apt-get update"
-  apt-get install -y -qq --no-install-recommends systemd unzip curl ca-certificates >/dev/null || fail "apt-get install"
+  # libicu72: .NET (Dafny's runtime) hard-fails without an ICU package in
+  # the slim bookworm image ("Couldn't find a valid ICU package installed").
+  apt-get install -y -qq --no-install-recommends systemd unzip curl ca-certificates libicu72 >/dev/null || fail "apt-get install"
 fi
 if [ ! -d "$DAEMON/internal/coregen" ]; then
   # Fresh CI checkout: the Dafny-generated kernel is gitignored, so generate
