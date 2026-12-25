@@ -21,27 +21,8 @@
   </section>
 
   <section class="statement">
-    <h2>The command to run</h2>
-    {{if .Command}}
-    <pre class="rendered command">{{range $i, $arg := .Command}}{{if $i}} {{end}}{{if $arg.Executable}}<strong>{{$arg.Text}}</strong>{{else}}{{$arg.Text}}{{end}}{{end}}</pre>
-    {{else}}
-    {{/* Legacy pending records only have the daemon's canonical rendered text. */}}
+    <h2>Canonical approval statement</h2>
     <pre class="rendered">{{.Rendered}}</pre>
-    {{end}}
-    {{if .Cwd}}
-    <h2>The working directory</h2>
-    <pre class="rendered">{{.Cwd}}</pre>
-    {{end}}
-    {{if .Env}}
-    <h2>Environment</h2>
-    <dl class="env">
-      {{range .Env}}<div><dt><code>{{.Name}}</code></dt><dd><code>{{.Value}}</code></dd></div>{{end}}
-    </dl>
-    {{end}}
-    {{if .Reason}}
-    <h2>Reason</h2>
-    <p class="reason">{{.Reason}}</p>
-    {{end}}
   </section>
 
   <section class="actions">

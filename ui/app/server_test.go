@@ -619,12 +619,41 @@ func TestAdmissionAtHTTPLevel(t *testing.T) {
 	}
 }
 
+// TestApprovalPageShowsCanonicalRender checks that the UI displays the daemon's
+// full canonical statement without reconstructing selected fields.
+func TestApprovalPageShowsCanonicalRender(t *testing.T) {
+	id := mustID(t, 10)
+	canonical := "host: 0123456789abcdef\napproval: " + id + "\nrequester-uid: 501\nissued-at: 1700000000\nexpires-at: 1700000300\ncwd: /tmp/work\nargv: /bin/echo\nargv: hello\nenv: MODE=safe\nreason: operator request\n"
+	_, ts := newTestUI(t, func(s *stubDaemon, _ *Config) {
+		s.setPending([]protocol.PendingInfo{{
+			ID: id, Rendered: canonical, Argv: []string{"different-command"},
+			Cwd: "/different/path", Reason: "different reason", Status: "pending",
+		}})
+	})
+	resp, err := http.Get(ts.URL + "/a/" + id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body := readAll2(t, resp)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d", resp.StatusCode)
+	}
+	if !strings.Contains(body, `<pre class="rendered">`+canonical+`</pre>`) {
+		t.Errorf("approval page did not preserve the daemon's canonical render and line breaks")
+	}
+	if strings.Contains(body, "different-command") || strings.Contains(body, "different reason") {
+		t.Error("approval page reconstructed statement content from noncanonical fields")
+	}
+}
+
 // TestAllowedPeerSeesPage: the positive case through the whole stack.
 func TestAllowedPeerSeesPage(t *testing.T) {
 	id := mustID(t, 9)
 	s, ts := newTestUI(t, func(s *stubDaemon, _ *Config) {
 		s.setPending([]protocol.PendingInfo{{
-			ID: id, Statement: b64("stmt"), Challenge: "aa55", Rendered: "legacy display text",
+			ID: id, Statement: b64("stmt"), Challenge: "aa55",
+			Rendered: "host: 0011223344556677\napproval: " + id + "\nrequester-uid: 4294967295\nissued-at: 1700000000\nexpires-at: 1700000300\ncwd: /tmp/work dir\nargv: /bin/echo\nargv: hello world\nargv: x'y\nenv: SECRET=<hostile & value>\nreason: review this\n",
 			IssuedAt:  time.Now().Add(-2 * time.Minute).Unix(),
 			ExpiresAt: time.Now().Add(5 * time.Minute).Unix(), RequesterUID: ^uint32(0),
 			Argv: []string{"/bin/echo", "hello world", "x'y"}, Cwd: "/tmp/work dir",
@@ -643,17 +672,13 @@ func TestAllowedPeerSeesPage(t *testing.T) {
 		t.Fatalf("status = %d", resp.StatusCode)
 	}
 	for _, want := range []string{
-		"approve.example.ts.net", "UID 4294967295", "<strong>&#39;/bin/echo&#39;</strong>",
-		"&#39;hello world&#39;", `&#39;x&#39;&#34;&#39;&#34;&#39;y&#39;`, "The working directory", "/tmp/work dir",
-		"Environment", "SECRET", "&lt;hostile &amp; value&gt;", "review this",
-		"datetime=\"", "in about 5 minutes", "minutes ago",
+		"approve.example.ts.net", "UID 4294967295", "host: 0011223344556677", "argv: /bin/echo",
+		"argv: hello world", "argv: x&#39;y", "cwd: /tmp/work dir", "env: SECRET=&lt;hostile &amp; value&gt;",
+		"reason: review this", `datetime="`, "in about 5 minutes", "minutes ago",
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("approval page missing %q", want)
 		}
-	}
-	if strings.Contains(body, "legacy display text") {
-		t.Error("structured statement was replaced by legacy rendered text")
 	}
 	if !strings.Contains(body, "/static/app.js") {
 		t.Error("app.js missing")
