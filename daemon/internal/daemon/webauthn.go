@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sync"
 
 	"github.com/go-webauthn/webauthn/protocol"
 	"github.com/go-webauthn/webauthn/webauthn"
@@ -21,6 +22,7 @@ type WebAuthn struct {
 	wa    *webauthn.WebAuthn
 	cfg   Config
 	store *Store
+	locks credLocks
 }
 
 func NewWebAuthn(cfg Config, store *Store) (*WebAuthn, error) {
@@ -83,24 +85,100 @@ func (w *WebAuthn) BeginLogin(identity string, challenge []byte) (*protocol.Cred
 }
 
 // FinishLogin re-derives the same options (the challenge is deterministic),
-// verifies the assertion, and persists the new sign count.
-func (w *WebAuthn) FinishLogin(identity string, challenge []byte, body io.Reader) (*webauthn.Credential, error) {
+// verifies the assertion and applies the clone-counter policy.  The caller
+// must hold this credential's lock (LockCredential) across this call and the
+// consume that follows, so verification → counter update → consume is one
+// serialised critical section per credential (TSA-11).
+//
+// Every WebAuthn check — signature, origin, RP id, challenge, UP/UV — is
+// still go-webauthn's; it also computes its own Authenticator.CloneWarning
+// for a non-advancing counter without ever rejecting the assertion.  The
+// daemon's policy lives in Store.AdvanceCredentialSignCount and is fed with
+// the counter the assertion's authenticator data carried, not with the
+// library's post-update value (which is max(stored, presented) and would
+// hide a non-advancing counter).
+func (w *WebAuthn) FinishLogin(identity string, challenge []byte, body io.Reader) (*webauthn.Credential, SignCountDecision, error) {
 	parsed, err := protocol.ParseCredentialRequestResponseBody(body)
 	if err != nil {
-		return nil, fmt.Errorf("assertion response: %w", err)
+		return nil, SignCountDecision{}, fmt.Errorf("assertion response: %w", err)
 	}
 	_, session, err := w.BeginLogin(identity, challenge)
 	if err != nil {
-		return nil, err
+		return nil, SignCountDecision{}, err
 	}
 	cred, err := w.wa.ValidateLogin(w.user(identity), *session, parsed)
 	if err != nil {
-		return nil, err
+		return nil, SignCountDecision{}, err
 	}
-	if err := w.store.UpdateCredentialSignCount(cred.ID, cred.Authenticator.SignCount); err != nil {
-		return nil, err
+	decision, err := w.store.AdvanceCredentialSignCount(cred.ID, parsed.Response.AuthenticatorData.Counter)
+	if err != nil {
+		return nil, SignCountDecision{}, err
 	}
-	return cred, nil
+	return cred, decision, nil
+}
+
+// AssertionCredentialID returns the credential id an assertion claims, parsed
+// from the raw body without verifying anything.  It exists so the caller can
+// take the per-credential lock before verification (TSA-11).  The id is only
+// a claim at this point: go-webauthn matches it against the identity's
+// enrolled registry during validation and returns that same credential, so a
+// lock taken on a bogus id is released again when validation fails, before
+// any state is touched.
+func AssertionCredentialID(body []byte) ([]byte, error) {
+	parsed, err := protocol.ParseCredentialRequestResponseBody(bytes.NewReader(body))
+	if err != nil {
+		return nil, fmt.Errorf("assertion response: %w", err)
+	}
+	return parsed.RawID, nil
+}
+
+// credLocks is the TSA-11 per-credential critical section.  Entries are
+// reference counted, so the map cannot grow without bound on assertions that
+// name credentials nobody enrolled.
+type credLocks struct {
+	mu sync.Mutex
+	m  map[string]*credLock
+}
+
+type credLock struct {
+	mu   sync.Mutex
+	refs int
+}
+
+// lock blocks until the credential's critical section is free and returns its
+// release function.  Every lock must be paired with exactly one unlock.
+func (l *credLocks) lock(id []byte) (unlock func()) {
+	key := string(id)
+	l.mu.Lock()
+	if l.m == nil {
+		l.m = map[string]*credLock{}
+	}
+	e := l.m[key]
+	if e == nil {
+		e = &credLock{}
+		l.m[key] = e
+	}
+	e.refs++
+	l.mu.Unlock()
+
+	e.mu.Lock()
+	return func() {
+		e.mu.Unlock()
+		l.mu.Lock()
+		e.refs--
+		if e.refs == 0 {
+			delete(l.m, key)
+		}
+		l.mu.Unlock()
+	}
+}
+
+// LockCredential takes the per-credential lock for the critical section
+// "verify assertion → advance counter → consume record".  The id is the one
+// the assertion claims (AssertionCredentialID); unlock must be called on every
+// path out of the section.
+func (w *WebAuthn) LockCredential(id []byte) (unlock func()) {
+	return w.locks.lock(id)
 }
 
 // VerifyStoredAssertion re-checks an approval's stored assertion offline: the

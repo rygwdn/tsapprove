@@ -394,19 +394,88 @@ func (s *Store) RevokeCredential(idHex string) error {
 	return nil
 }
 
-// UpdateCredentialSignCount stores the authenticator's new signature counter
-// after a successful assertion (clone detection is go-webauthn's boundary).
-func (s *Store) UpdateCredentialSignCount(id []byte, count uint32) error {
+// SignCountDecision is the TSA-11 clone-counter outcome of one verified
+// assertion.  Presented is the counter the assertion's authenticator data
+// carried, Stored the counter held before it, Changed whether the stored
+// counter advanced to Presented, and CloneWarning whether a non-advancing
+// nonzero counter was recorded (never a rejection).
+type SignCountDecision struct {
+	Presented    uint32
+	Stored       uint32
+	Changed      bool
+	CloneWarning bool
+}
+
+// AdvanceCredentialSignCount applies the clone-counter policy to the counter
+// one assertion presented.  The policy is monotonic and warning-only (TSA-11):
+//
+//   - presented == 0: a synced passkey (or any non-counting authenticator)
+//     legitimately reports zero forever.  Zero is accepted, never recorded as
+//     a clone signal, and never lowers a nonzero stored counter.
+//   - presented > stored: the counter advanced — store it (the only case that
+//     writes).
+//   - 0 < presented <= stored: the authenticator did not advance — record a
+//     CloneWarning audit event and keep the higher stored value.  The
+//     assertion itself is not rejected: the signature, origin, RP id,
+//     challenge and UV checks already passed, and a legitimate assertion that
+//     merely arrived out of order must not fail an approval.
+//
+// The comparison is done under the store mutex, so it is a compare-and-swap
+// against the current value: a concurrent assertion can never lower the
+// counter, whatever order the updates land in.  The caller additionally holds
+// the per-credential lock across verification, this call and the consume, so
+// the common path is fully serialised per credential.
+func (s *Store) AdvanceCredentialSignCount(id []byte, presented uint32) (SignCountDecision, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	key := hex.EncodeToString(id)
 	c, ok := s.creds[key]
 	if !ok {
-		return errors.New("credential is not registered")
+		return SignCountDecision{}, errors.New("credential is not registered")
 	}
-	c.Key.Authenticator.SignCount = count
-	s.creds[key] = c
-	return s.persistCredentialsLocked()
+	prev := c.Key.Authenticator.SignCount
+	out := SignCountDecision{Presented: presented, Stored: prev}
+	switch {
+	case presented == 0:
+		// Legitimate zero: nothing to store, nothing to warn about.
+	case presented > prev:
+		out.Changed = true
+	default:
+		out.CloneWarning = true
+	}
+	if out.Changed {
+		c.Key.Authenticator.SignCount = presented
+		s.creds[key] = c
+		if err := s.persistCredentialsLocked(); err != nil {
+			// The durable file is the authority: roll the in-memory value
+			// back so the registry never claims a counter it does not hold.
+			c.Key.Authenticator.SignCount = prev
+			s.creds[key] = c
+			return out, err
+		}
+	}
+	if out.CloneWarning {
+		if err := s.auditAppend(AuditEntry{
+			Event:         "CloneWarning",
+			CredID:        strPtr(key),
+			Identity:      strPtr(c.BoundIdentity),
+			Device:        strPtr(c.BoundDevice),
+			Decision:      "clone-warning",
+			Reason:        fmt.Sprintf("sign count did not advance: presented %d <= stored %d", presented, prev),
+			SignCount:     uint32Ptr(presented),
+			PrevSignCount: uint32Ptr(prev),
+			// The stored counter is deliberately left alone.
+			SignCountChanged: boolPtr(false),
+			CloneWarning:     boolPtr(true),
+		}); err != nil {
+			return out, err
+		}
+		s.traceEvent("clone_warning", map[string]any{
+			"cred": key, "identity": c.BoundIdentity,
+			"presented": presented, "stored": prev,
+		})
+	}
+	return out, nil
 }
 
 // ListCredentials returns registry metadata (never key material).
@@ -577,8 +646,12 @@ func (s *Store) streamSink(id []byte) OutputSink {
 // before returning.  The caller may spawn the command only after this returns
 // Execute; the record can never be approved twice.  device is the stable
 // device ID the approval is presented from (a UI claim); the kernel requires
-// the enrolled (identity, device) pair.
-func (s *Store) Approve(id []byte, identity, device string, credID, assertionJSON []byte) (Snapshot, core.Verdict, error) {
+// the enrolled (identity, device) pair.  sc carries the TSA-11 clone-counter
+// evidence of the assertion that authorized this approval (nil when the
+// caller has no ceremony evidence, e.g. a synthetic approval in a test) and
+// is recorded on the audit entry so the log shows whether the counter
+// advanced or warned.
+func (s *Store) Approve(id []byte, identity, device string, credID, assertionJSON []byte, sc *SignCountDecision) (Snapshot, core.Verdict, error) {
 	// The decision time is sampled under the mutex so the expiry sweep, the
 	// kernel decision and the audit entry all see the same instant even if
 	// the clock moves concurrently.
@@ -586,6 +659,7 @@ func (s *Store) Approve(id []byte, identity, device string, credID, assertionJSO
 	defer s.mu.Unlock()
 	now := s.clock()
 	s.expireLocked(now)
+	signCount, prevSignCount, signCountChanged, cloneWarning := counterFields(sc)
 
 	key := hex.EncodeToString(id)
 	p, ok := s.records[key]
@@ -602,6 +676,8 @@ func (s *Store) Approve(id []byte, identity, device string, credID, assertionJSO
 			IdentitySource: IdentitySourceSocketClaim,
 			CredID:         strPtr(hex.EncodeToString(credID)),
 			Decision:       "reject", RejectReason: v.Reason,
+			SignCount: signCount, PrevSignCount: prevSignCount,
+			SignCountChanged: signCountChanged, CloneWarning: cloneWarning,
 		})
 		s.traceEvent("approve_rejected", map[string]any{"id": key, "reason": v.Reason})
 		return p.snapshot(), v, nil
@@ -623,7 +699,9 @@ func (s *Store) Approve(id []byte, identity, device string, credID, assertionJSO
 		IdentitySource: IdentitySourceSocketClaim,
 		CredID:         strPtr(hex.EncodeToString(credID)),
 		Decision:       "execute",
-		Statement:      strPtr(b64(p.Statement)), Challenge: strPtr(hex.EncodeToString(p.Challenge)),
+		SignCount:      signCount, PrevSignCount: prevSignCount,
+		SignCountChanged: signCountChanged, CloneWarning: cloneWarning,
+		Statement: strPtr(b64(p.Statement)), Challenge: strPtr(hex.EncodeToString(p.Challenge)),
 		Assertion: strPtr(string(assertionJSON)),
 	}); err != nil {
 		s.signalChangeLocked()
@@ -946,6 +1024,20 @@ func envBytes(env [][2]string) [][2][]byte {
 }
 
 func strPtr(s string) *string { return &s }
+
+func uint32Ptr(v uint32) *uint32 { return &v }
+
+func boolPtr(v bool) *bool { return &v }
+
+// counterFields spreads a clone-counter decision into the four audit fields.
+// A nil decision means "no ceremony evidence": every field stays unset, so a
+// synthetic approval writes exactly the entry shape it wrote before TSA-11.
+func counterFields(sc *SignCountDecision) (signCount, prevSignCount *uint32, changed, warned *bool) {
+	if sc == nil {
+		return nil, nil, nil, nil
+	}
+	return uint32Ptr(sc.Presented), uint32Ptr(sc.Stored), boolPtr(sc.Changed), boolPtr(sc.CloneWarning)
+}
 
 func b64(b []byte) string { return base64.StdEncoding.EncodeToString(b) }
 

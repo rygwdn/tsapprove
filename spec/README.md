@@ -234,7 +234,10 @@ $Q verify --main=tsapprove --invariant=inv_s1 --max-steps=6 spec/mutants/mut_s1.
   (no argv is modelled), and `finish(id)` (the caller collecting the result)
   changes nothing safety-relevant, so it is omitted.
 - WebAuthn cryptography, `sign_count`, origin/rpId checks: `approve` stands
-  for a verified assertion.
+  for a verified assertion.  The daemon's clone-counter policy (TSA-11:
+  monotonic, warning-only, zero allowed for synced passkeys) sits outside the
+  model as well, so a `clone_warning` trace line replays as a no-op and does
+  not change `auditLen`.
 - `WhoIs`, tailnet reachability, and self/routed-connection rejection (§2):
   `authorize` admits an identity into `policy` directly.
 - The actual audit entries (only the append counter is modelled).

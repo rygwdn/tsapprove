@@ -352,9 +352,15 @@ environment), and deployment changes are deferred until the build has been revie
    check of §2. The page fetches WebAuthn options for `id` (`allowCredentials` = the
    credentials bound to that identity, with `challenge = SHA-256("tsapprove/challenge/v1\0" || statement)`),
    and the phone prompts for Face ID.
-5. The UI posts the assertion to `tsapproved`. `go-webauthn` verifies the WebAuthn
+5. The UI posts the assertion to `tsapproved`. One assertion runs as a single
+   critical section **per credential** (TSA-11): the credential id the assertion
+   claims takes a per-credential lock held across the WebAuthn verification, the
+   signature-counter update and the consume below, so two assertions for the same
+   passkey can never interleave. `go-webauthn` verifies the WebAuthn
    cryptographic envelope (`clientDataJSON`, `origin`, `rpIdHash`, `UP`/`UV` flags,
-   signature, `sign_count`), and `tsapprove-core` (Dafny) decides the state
+   signature); the signature counter is then compared by the daemon under that
+   lock (see "Signature counters and cloned authenticators"); and
+   `tsapprove-core` (Dafny) decides the state
    transition, enforcing in order:
    - the pending record exists and is not expired, consumed, or denied;
    - the credential id is registered, its `bound_identity` matches the identity
@@ -368,6 +374,45 @@ environment), and deployment changes are deferred until the build has been revie
 7. Caller receives `{status, exit_code, stdout, stderr}`.
 
 Deny is a button on the same page: pending → denied, caller returns denied.
+
+#### Signature counters and cloned authenticators (TSA-11)
+
+`sign_count` is checked, but it is **not** a rejection criterion. The policy is
+monotonic, warning-only, and lives in the daemon (`Store.AdvanceCredentialSignCount`);
+the Quint model and the Dafny kernel do not model it (`spec/README.md`,
+"WebAuthn cryptography, `sign_count` ... is not modelled"), and the `clone_warning`
+trace line replays as a no-op.
+
+- **The stored counter only moves up.** The update is a compare-and-swap under
+  the store mutex, inside the per-credential section of step 5, so a lower
+  incoming counter can never overwrite a higher stored one whatever order
+  concurrent assertions land in. The `approve` entry records the presented
+  counter, the stored counter and whether the stored counter changed.
+- **Zero is legitimate and is never a clone signal.** Synced passkeys (platform
+  authenticators and passkeys restored from cloud sync) never increment and
+  report `0` forever. A presented `0` is accepted, never recorded as a
+  `CloneWarning`, and never lowers a nonzero stored counter — so a legitimate
+  zero assertion is never rejected, including when a counting authenticator had
+  already advanced the same credential's counter to `N > 0`.
+- **A non-advancing nonzero counter (`0 < presented <= stored`) warns, it does
+  not reject.** The assertion's signature, origin, RP id, challenge and UV checks
+  are unchanged and remain the only rejection criteria. The daemon appends a
+  `CloneWarning` audit event (credential, presented/stored counts,
+  `sign_count_changed: false`), emits `clone_warning` on the diagnostic trace,
+  leaves the stored counter alone, and the approval proceeds.
+- **Evidence, not silence.** Every `approve` entry carries `sign_count`,
+  `prev_sign_count`, `sign_count_changed` and `clone_warning`. Those four fields
+  are pointers with `omitempty` on purpose: an audit entry written before TSA-11
+  re-encodes byte-identically, so `audit verify` still re-hashes an existing log
+  and still re-verifies its stored assertions offline.
+
+**Unresolved policy (deliberately not implemented):** a clone signal is advisory
+only, so a deployment that wants `CloneWarning` to fail closed has no switch
+today; likewise there is no way to escalate "presented 0 while stored > 0" for a
+credential the operator *knows* is a counting authenticator. Both are single-site
+changes in `Store.AdvanceCredentialSignCount` (add a `clone_policy` config knob);
+they are not implemented because rejecting on a counter alone would break
+out-of-order approvals and synced passkeys, which is the larger failure.
 
 ### Timeouts and defaults
 
@@ -491,7 +536,7 @@ Each property names the tool that discharges it and the artifact that holds it.
 | P4 | `consumed` is monotone; `Consume` is idempotent on already-consumed ids | Dafny | `core/State.dfy` |
 | P5 | Protocol invariants S1–S10 and liveness L1 | Quint + Apalache/TLC | `spec/tsapprove.qnt` |
 | P6 | Implementation traces are behaviours of the model | Apalache trace validation | `spec/trace/`, daemon NDJSON event log |
-| P7 | Concurrency & race freedom in the Go pending store and sockets | `go test -race` + fuzzing (`go test -fuzz`) | `daemon/*_test.go` |
+| P7 | Concurrency & race freedom in the Go pending store and sockets, and the per-credential verify → counter-update → consume section | `go test -race` + fuzzing (`go test -fuzz`) | `daemon/*_test.go` |
 
 Notes on the split:
 
@@ -523,10 +568,14 @@ The proofs live in the repo, run in CI (`dafny verify`, `quint verify` / `apalac
 | UI state dir | 0700 operator | `tsnet` node state, cert cache |
 
 Audit entries: `{ts, event, id, statement_hash, argv, cwd, reason, identity, cred_id,
-decision, exit_code, prev_hash, hash}` with
+decision, exit_code, prev_hash, hash}` plus the TSA-11 counter fields
+`{sign_count, prev_sign_count, sign_count_changed, clone_warning}` (all absent on
+entries written before TSA-11) and the statement/challenge/assertion evidence of
+§3, with
 `hash = SHA-256(prev_hash || canonical_json(entry))`. `tsapproved audit verify`
 recomputes the chain and re-verifies every stored assertion against the recomputed
-challenge — the offline check from §3, runnable on the machine itself.
+challenge — the offline check from §3, runnable on the machine itself. A
+`CloneWarning` event carries the same counter fields with its reason.
 
 ---
 
@@ -603,3 +652,10 @@ WebAuthn library's verification rules.
    not.
 4. **The operator's judgement.** Verification says the approved command is the
    executed command. It says nothing about whether the command was a good idea.
+5. **Clone detection is advisory (TSA-11).** A non-advancing signature counter is
+   recorded and surfaced (`CloneWarning`), never rejected, and a `0` counter from a
+   synced passkey is accepted unconditionally. A cloned authenticator whose counter
+   happens to keep advancing, or an operator who never reads the audit log, is
+   therefore not stopped by the counter — only by the binding of credential to
+   (identity, device) and by the challenge. See §4, "Signature counters and cloned
+   authenticators".
