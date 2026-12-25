@@ -96,10 +96,7 @@ func TestPushSubscribeRejectsEgressEndpoints(t *testing.T) {
 	}
 	for _, ep := range bad {
 		body := fmt.Sprintf(`{"endpoint":%q,"keys":{"auth":%q,"p256dh":%q}}`, ep, auth, p256dh)
-		resp, err := http.Post(ts.URL+"/push/subscribe", "application/json", strings.NewReader(body))
-		if err != nil {
-			t.Fatalf("POST %q: %v", ep, err)
-		}
+		resp := csrfPost(t, ts.URL+"/push/subscribe", "application/json", strings.NewReader(body))
 		resp.Body.Close()
 		if resp.StatusCode != http.StatusBadRequest {
 			t.Errorf("endpoint %q: got %d, want 400", ep, resp.StatusCode)
@@ -114,10 +111,7 @@ func TestPushSubscribeRejectsEgressEndpoints(t *testing.T) {
 	}
 	for _, k := range badKeys {
 		body := fmt.Sprintf(`{"endpoint":"https://push.example/abc","keys":{"auth":%q,"p256dh":%q}}`, k[0], k[1])
-		resp, err := http.Post(ts.URL+"/push/subscribe", "application/json", strings.NewReader(body))
-		if err != nil {
-			t.Fatal(err)
-		}
+		resp := csrfPost(t, ts.URL+"/push/subscribe", "application/json", strings.NewReader(body))
 		resp.Body.Close()
 		if resp.StatusCode != http.StatusBadRequest {
 			t.Errorf("keys auth=%q p256dh=%q prefix: got %d, want 400", k[0], k[1][:min(8, len(k[1]))], resp.StatusCode)
@@ -132,10 +126,7 @@ func TestPushSubscribeRejectsEgressEndpoints(t *testing.T) {
 		"https://push.example:443/abc",
 	} {
 		body := fmt.Sprintf(`{"endpoint":%q,"keys":{"auth":%q,"p256dh":%q}}`, ep, auth, p256dh)
-		resp, err := http.Post(ts.URL+"/push/subscribe", "application/json", strings.NewReader(body))
-		if err != nil {
-			t.Fatal(err)
-		}
+		resp := csrfPost(t, ts.URL+"/push/subscribe", "application/json", strings.NewReader(body))
 		resp.Body.Close()
 		if resp.StatusCode != http.StatusOK {
 			t.Errorf("good endpoint %q: got %d, want 200", ep, resp.StatusCode)
