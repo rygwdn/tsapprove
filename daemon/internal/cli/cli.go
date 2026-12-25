@@ -28,6 +28,8 @@ import (
 	"syscall"
 	"time"
 
+	"golang.org/x/term"
+
 	"tsapprove/internal/daemon"
 	"tsapprove/internal/setup"
 )
@@ -325,11 +327,10 @@ func Ping(st Streams, args []string) error {
 	return nil
 }
 
-// BootstrapEnroll opens the one-time first-approver window.  It must run as
+// BootstrapEnroll opens the one-time first-approver window. It must run as
 // root over SSH on the host: the daemon only accepts bootstrap_begin from
-// uid 0 on the local socket.  The returned URL is printed exactly once, to
-// this process's stdout (the invoking SSH session's tty); the daemon never
-// logs, audits or traces the key or the URL.
+// uid 0 on the local socket. The bearer URL is written only through /dev/tty
+// after verifying that it is a terminal; it never goes through stdout or logs.
 //
 // This is the passkey-registry bootstrap, not tailnet node enrollment: the
 // tsapprove UI must already be running as an enrolled tailnet node serving
@@ -363,18 +364,17 @@ func BootstrapEnroll(st Streams, args []string) error {
 
 // bootstrapOpen is the single implementation of the bootstrap_begin client
 // call, shared by the `bootstrap enroll` verb (bootstrapWindow) and by the
-// setup flow (bootstrapImpl): one protocol handling — URL printing, retries
-// and sealed detection. It sends bootstrap_begin over the daemon's control
-// socket, prints the URL block exactly once to out on success, and returns
-// the window's expiry so a caller can wait for the enrollment against it
-// (0 for every non-opened outcome).
+// setup flow (bootstrapImpl): one protocol handling, URL printing, retries
+// and sealed detection. It writes the bearer URL only to terminal, prints
+// non-secret status to out, and returns the window expiry for optional
+// enrollment waiting (0 for every non-opened outcome).
 //
 // The daemon socket may not be up yet right after setup registers the
 // service (launchd/systemd is still starting it), so a refused connection is
 // retried with a bounded wait instead of failing the whole setup run. A
 // sealed bootstrap — the first approver already enrolled — is not an error:
 // BootstrapSealed tells the caller to print an idempotent no-op message.
-func bootstrapOpen(cfg *daemon.Config, out io.Writer) (setup.BootstrapOutcome, int64, error) {
+func bootstrapOpen(cfg *daemon.Config, out, terminal io.Writer) (setup.BootstrapOutcome, int64, error) {
 	deadline := time.Now().Add(bootstrapSocketWait)
 	var lastErr error
 	for {
@@ -390,7 +390,7 @@ func bootstrapOpen(cfg *daemon.Config, out io.Writer) (setup.BootstrapOutcome, i
 				}
 				return "", 0, errors.New(resp.Error)
 			}
-			fmt.Fprintf(out, `First-approver bootstrap window opened (expires %s).
+			if _, err := fmt.Fprintf(terminal, `First-approver bootstrap window opened (expires %s).
 
 Open this URL on your phone — on the tailnet, from an admitted device:
 
@@ -402,7 +402,9 @@ Register a passkey when prompted; the credential will be bound to the
 device and identity you are signed in with.  The window closes after the
 first successful enrollment, after %d minutes, or on any failed ceremony.
 `, time.Unix(resp.ExpiresAt, 0).Format(time.RFC3339), resp.URL,
-				int(time.Until(time.Unix(resp.ExpiresAt, 0)).Minutes()))
+				int(time.Until(time.Unix(resp.ExpiresAt, 0)).Minutes())); err != nil {
+				return "", 0, errors.New("bootstrap: failed to write the bearer URL to the controlling terminal")
+			}
 			return setup.BootstrapOpened, resp.ExpiresAt, nil
 		}
 		lastErr = err
@@ -418,8 +420,27 @@ first successful enrollment, after %d minutes, or on any failed ceremony.
 // bootstrapOpen directly and additionally waits for the enrollment
 // (waitForEnrollment).
 func bootstrapWindow(cfg *daemon.Config, out io.Writer) (setup.BootstrapOutcome, error) {
-	outcome, _, err := bootstrapOpen(cfg, out)
+	terminal, err := openBootstrapTerminal()
+	if err != nil {
+		return "", err
+	}
+	defer terminal.Close()
+	outcome, _, err := bootstrapOpen(cfg, out, terminal)
 	return outcome, err
+}
+
+// openBootstrapTerminal opens /dev/tty (the process's controlling terminal),
+// then verifies the descriptor is a terminal before it can receive a bearer URL.
+var openBootstrapTerminal = func() (io.WriteCloser, error) {
+	f, err := os.OpenFile("/dev/tty", os.O_WRONLY, 0)
+	if err != nil {
+		return nil, errors.New("bootstrap: a controlling terminal is required to display the bearer URL")
+	}
+	if !term.IsTerminal(int(f.Fd())) {
+		_ = f.Close()
+		return nil, errors.New("bootstrap: a controlling terminal is required to display the bearer URL")
+	}
+	return f, nil
 }
 
 // waitForEnrollment polls the daemon's credential list — cred_list, the

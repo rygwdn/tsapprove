@@ -528,14 +528,14 @@ func Run(p Plan, ops Ops, login LoginFunc, boot BootstrapFunc, out io.Writer) (*
 		if boot == nil {
 			return nil, errors.New("setup: no bootstrap implementation linked (a system --apply run opens the first-approver bootstrap window itself)")
 		}
-		fmt.Fprintln(out, "first-approver bootstrap: opening the one-time window (its URL is printed once, below)")
+		fmt.Fprintln(out, "first-approver bootstrap: opening the one-time window (its URL is displayed once on the controlling terminal)")
 		outcome, err := boot(t.configPath, out)
 		if err != nil {
 			return nil, fmt.Errorf("setup: first-approver bootstrap: %w", err)
 		}
 		switch outcome {
 		case BootstrapOpened:
-			res.System = append(res.System, "first-approver bootstrap window opened (URL printed above; five minutes, one enrollment)")
+			res.System = append(res.System, "first-approver bootstrap window opened (URL displayed on the controlling terminal; five minutes, one enrollment)")
 			bootstrapAttempted = true
 		case BootstrapSealed:
 			fmt.Fprintln(out, "first-approver bootstrap is already sealed (the first approver is enrolled) — nothing to do")

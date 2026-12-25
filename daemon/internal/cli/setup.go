@@ -343,7 +343,12 @@ func bootstrapImpl(configPath string, out io.Writer) (setup.BootstrapOutcome, er
 	if err != nil {
 		return "", fmt.Errorf("setup: reading the generated config for the daemon socket: %w", err)
 	}
-	outcome, expiresAt, err := bootstrapOpen(&cfg, out)
+	terminal, err := openBootstrapTerminal()
+	if err != nil {
+		return "", err
+	}
+	defer terminal.Close()
+	outcome, expiresAt, err := bootstrapOpen(&cfg, out, terminal)
 	if err != nil {
 		return "", err
 	}

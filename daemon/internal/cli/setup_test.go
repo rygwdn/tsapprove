@@ -5,6 +5,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -23,6 +25,19 @@ import (
 // A cred_list request is answered with an empty credential list — or, when
 // credEnrollAfter is set, with one enrolled credential from that call onward,
 // standing in for the daemon's registry filling at enrollment time.
+type bootstrapTestTerminal struct{ io.Writer }
+
+func (bootstrapTestTerminal) Close() error { return nil }
+
+func withBootstrapTerminal(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	old := openBootstrapTerminal
+	openBootstrapTerminal = func() (io.WriteCloser, error) { return bootstrapTestTerminal{&buf}, nil }
+	t.Cleanup(func() { openBootstrapTerminal = old })
+	return &buf
+}
+
 type fakeBootstrapDaemon struct {
 	resp daemon.Response
 	// delay, when > 0, delays the listener's accept — used to prove the
@@ -112,6 +127,7 @@ func shortSocket(t *testing.T) string {
 // TestBootstrapWindowOpensAndPrintsURL: the shared bootstrap_begin client
 // path opens the window and prints the URL exactly once.
 func TestBootstrapWindowOpensAndPrintsURL(t *testing.T) {
+	terminal := withBootstrapTerminal(t)
 	socket := shortSocket(t)
 	fd := &fakeBootstrapDaemon{resp: daemon.Response{OK: true, URL: "https://login.tailscale.com/a/abc#key=SECRET", ExpiresAt: time.Now().Add(5 * time.Minute).Unix()}}
 	fd.serveT(t, socket)
@@ -124,10 +140,13 @@ func TestBootstrapWindowOpensAndPrintsURL(t *testing.T) {
 	if outcome != setup.BootstrapOpened {
 		t.Fatalf("outcome = %q, want BootstrapOpened", outcome)
 	}
-	if got := strings.Count(out.String(), "https://login.tailscale.com/a/abc"); got != 1 {
-		t.Fatalf("URL must be printed exactly once, got %d:\n%s", got, out.String())
+	if got := strings.Count(terminal.String(), "https://login.tailscale.com/a/abc"); got != 1 {
+		t.Fatalf("URL must be printed exactly once to terminal, got %d:\n%s", got, terminal.String())
 	}
-	if !strings.Contains(out.String(), "First-approver bootstrap window opened") {
+	if strings.Contains(out.String(), "https://login.tailscale.com") {
+		t.Fatalf("URL leaked to normal output:\n%s", out.String())
+	}
+	if !strings.Contains(terminal.String(), "First-approver bootstrap window opened") {
 		t.Fatalf("missing the opening message:\n%s", out.String())
 	}
 	if len(fd.reqs) != 1 || fd.reqs[0].Method != daemon.MethodBootstrapBegin {
@@ -139,6 +158,7 @@ func TestBootstrapWindowOpensAndPrintsURL(t *testing.T) {
 // first approver enrolled) is BootstrapSealed with no error and no URL —
 // the message is the caller's to print.
 func TestBootstrapWindowSealedIsIdempotent(t *testing.T) {
+	withBootstrapTerminal(t)
 	socket := shortSocket(t)
 	fd := &fakeBootstrapDaemon{resp: daemon.Response{OK: false, Error: "bootstrap is sealed (first approver already enrolled)"}}
 	fd.serveT(t, socket)
@@ -159,6 +179,7 @@ func TestBootstrapWindowSealedIsIdempotent(t *testing.T) {
 // TestBootstrapWindowAlreadyRegisteredSealed: the daemon's other sealed
 // message ("a credential is already registered") is treated the same way.
 func TestBootstrapWindowAlreadyRegisteredSealed(t *testing.T) {
+	withBootstrapTerminal(t)
 	socket := shortSocket(t)
 	fd := &fakeBootstrapDaemon{resp: daemon.Response{OK: false, Error: "bootstrap: a credential is already registered"}}
 	fd.serveT(t, socket)
@@ -172,6 +193,7 @@ func TestBootstrapWindowAlreadyRegisteredSealed(t *testing.T) {
 // TestBootstrapWindowDaemonErrorSurfaces: a non-sealed daemon error fails
 // the run (never silently swallowed).
 func TestBootstrapWindowDaemonErrorSurfaces(t *testing.T) {
+	withBootstrapTerminal(t)
 	socket := shortSocket(t)
 	fd := &fakeBootstrapDaemon{resp: daemon.Response{OK: false, Error: "something is broken"}}
 	fd.serveT(t, socket)
@@ -185,6 +207,7 @@ func TestBootstrapWindowDaemonErrorSurfaces(t *testing.T) {
 // (launchd is still starting the daemon); the bounded retry waits for it
 // and then opens the window instead of failing the whole setup run.
 func TestBootstrapWindowWaitsForLateSocket(t *testing.T) {
+	terminal := withBootstrapTerminal(t)
 	socket := shortSocket(t)
 	fd := &fakeBootstrapDaemon{resp: daemon.Response{OK: true, URL: "https://login.tailscale.com/a/late#key=K", ExpiresAt: time.Now().Add(5 * time.Minute).Unix()}}
 	// start the listener slightly late
@@ -201,7 +224,7 @@ func TestBootstrapWindowWaitsForLateSocket(t *testing.T) {
 	if err != nil {
 		t.Fatalf("a late socket must be waited for, got %v", err)
 	}
-	if outcome != setup.BootstrapOpened || !strings.Contains(out.String(), "https://login.tailscale.com/a/late") {
+	if outcome != setup.BootstrapOpened || !strings.Contains(terminal.String(), "https://login.tailscale.com/a/late") {
 		t.Fatalf("outcome=%q out=%s", outcome, out.String())
 	}
 }
@@ -209,6 +232,7 @@ func TestBootstrapWindowWaitsForLateSocket(t *testing.T) {
 // TestBootstrapWindowBoundedWait: a socket that never appears fails within
 // the bounded window with a clear, actionable message (no infinite hang).
 func TestBootstrapWindowBoundedWait(t *testing.T) {
+	withBootstrapTerminal(t)
 	oldWait := bootstrapSocketWait
 	bootstrapSocketWait = 300 * time.Millisecond
 	t.Cleanup(func() { bootstrapSocketWait = oldWait })
@@ -295,14 +319,14 @@ func TestSetupRequiresNameOrFQDN(t *testing.T) {
 func TestPlausibleIdentity(t *testing.T) {
 	cases := map[string]bool{
 		"approver@example.org":   true,
-		"a@b.co":             true,
-		"":                   false,
-		"tagged-devices":     false,
-		"tagged-devices@x":   false,
-		"tag:tsapprove-web":  false,
-		"no-at-sign":         false,
-		"@example.com":       false,
-		"name@":              false,
+		"a@b.co":                 true,
+		"":                       false,
+		"tagged-devices":         false,
+		"tagged-devices@x":       false,
+		"tag:tsapprove-web":      false,
+		"no-at-sign":             false,
+		"@example.com":           false,
+		"name@":                  false,
 		"  approver@example.org": true,
 	}
 	for in, want := range cases {
@@ -386,6 +410,7 @@ func shrinkWaitKnobs(t *testing.T) {
 // `bootstrap enroll` verb — stays in the terminal and polls the daemon's
 // root-only cred_list until the first credential appears, then reports it.
 func TestBootstrapImplWaitsForEnrollment(t *testing.T) {
+	terminal := withBootstrapTerminal(t)
 	shrinkWaitKnobs(t)
 	socket := shortSocket(t)
 	fd := &fakeBootstrapDaemon{
@@ -404,8 +429,11 @@ func TestBootstrapImplWaitsForEnrollment(t *testing.T) {
 		t.Fatalf("outcome = %q, want BootstrapOpened", outcome)
 	}
 	s := out.String()
-	if strings.Count(s, "https://login.tailscale.com/a/abc") != 1 {
-		t.Fatalf("URL must be printed exactly once:\n%s", s)
+	if strings.Count(terminal.String(), "https://login.tailscale.com/a/abc") != 1 {
+		t.Fatalf("URL must be printed exactly once:\n%s", terminal.String())
+	}
+	if strings.Contains(s, "https://login.tailscale.com") {
+		t.Fatalf("URL leaked to setup output:\n%s", s)
 	}
 	if !strings.Contains(s, "first approver enrolled") || !strings.Contains(s, "approver@example.org") {
 		t.Fatalf("the enrollment must be reported in the same terminal:\n%s", s)
@@ -422,6 +450,7 @@ func TestBootstrapImplWaitsForEnrollment(t *testing.T) {
 // enrollment does not fail the (already successful) provisioning run — it is
 // reported with the exact reopen command, and bounded.
 func TestBootstrapImplWaitExpiresQuietly(t *testing.T) {
+	withBootstrapTerminal(t)
 	shrinkWaitKnobs(t)
 	socket := shortSocket(t)
 	fd := &fakeBootstrapDaemon{resp: daemon.Response{OK: true, URL: "https://login.tailscale.com/a/exp#key=K", ExpiresAt: time.Now().Add(25 * time.Millisecond).Unix()}}
@@ -470,9 +499,72 @@ func TestWaitForEnrollmentInterruptStopsQuietly(t *testing.T) {
 	}
 }
 
-// TestBootstrapEnrollVerbDoesNotWait: only the setup flow waits; the verb
-// keeps its contract of printing the URL once and returning.
+// TestBootstrapEnrollWithoutControllingTerminalDoesNotExposeURL checks the
+// verb refuses before opening a bootstrap window when no controlling tty exists.
+func TestBootstrapEnrollWithoutControllingTerminalDoesNotExposeURL(t *testing.T) {
+	old := openBootstrapTerminal
+	openBootstrapTerminal = func() (io.WriteCloser, error) {
+		return nil, errors.New("bootstrap: a controlling terminal is required")
+	}
+	t.Cleanup(func() { openBootstrapTerminal = old })
+	socket := shortSocket(t)
+	fd := &fakeBootstrapDaemon{resp: daemon.Response{OK: true, URL: "https://login.tailscale.com/a/secret#key=DO_NOT_PRINT", ExpiresAt: time.Now().Add(time.Minute).Unix()}}
+	fd.serveT(t, socket)
+	cfgPath := writeTestConfig(t, socket)
+
+	var out, errOut bytes.Buffer
+	err := BootstrapEnroll(Streams{Out: &out, Err: &errOut, Prog: "tsapprove"}, []string{"enroll", "-config", cfgPath})
+	if err == nil || !strings.Contains(err.Error(), "controlling terminal") {
+		t.Fatalf("want a clear controlling-terminal error, got %v", err)
+	}
+	for name, text := range map[string]string{"stdout": out.String(), "stderr": errOut.String(), "error": err.Error()} {
+		if strings.Contains(text, "DO_NOT_PRINT") || strings.Contains(text, "/a/secret") {
+			t.Fatalf("bootstrap URL leaked to %s: %q", name, text)
+		}
+	}
+	if len(fd.reqs) != 0 {
+		t.Fatalf("bootstrap window must not open without a controlling terminal; got %d daemon requests", len(fd.reqs))
+	}
+}
+
+func TestSetupBootstrapWithoutControllingTerminalDoesNotExposeURL(t *testing.T) {
+	withUIDs(t, 501, 501)
+	oldTerminal := openBootstrapTerminal
+	openBootstrapTerminal = func() (io.WriteCloser, error) {
+		return nil, errors.New("bootstrap: a controlling terminal is required")
+	}
+	t.Cleanup(func() { openBootstrapTerminal = oldTerminal })
+
+	socket := shortSocket(t)
+	fd := &fakeBootstrapDaemon{resp: daemon.Response{OK: true, URL: "https://login.tailscale.com/a/setup#key=DO_NOT_PRINT", ExpiresAt: time.Now().Add(time.Minute).Unix()}}
+	fd.serveT(t, socket)
+	cfgPath := writeTestConfig(t, socket)
+	oldRunSetup := runSetup
+	runSetup = func(_ setup.Plan, _ setup.Ops, _ setup.LoginFunc, boot setup.BootstrapFunc, out io.Writer) (*setup.Result, error) {
+		_, err := boot(cfgPath, out)
+		return nil, err
+	}
+	t.Cleanup(func() { runSetup = oldRunSetup })
+
+	var out, errOut bytes.Buffer
+	err := Setup(Streams{Out: &out, Err: &errOut, Prog: "tsapprove"}, []string{"-dev", "-prefix", t.TempDir()})
+	if err == nil || !strings.Contains(err.Error(), "controlling terminal") {
+		t.Fatalf("want a clear controlling-terminal error, got %v", err)
+	}
+	for name, text := range map[string]string{"stdout": out.String(), "stderr": errOut.String(), "error": err.Error()} {
+		if strings.Contains(text, "DO_NOT_PRINT") || strings.Contains(text, "/a/setup") {
+			t.Fatalf("bootstrap URL leaked to %s: %q", name, text)
+		}
+	}
+	if len(fd.reqs) != 0 {
+		t.Fatalf("bootstrap window must not open without a controlling terminal; got %d daemon requests", len(fd.reqs))
+	}
+}
+
+// TestBootstrapEnrollVerbDoesNotWait: only setup waits; the verb emits the URL
+// to the controlling terminal once and returns.
 func TestBootstrapEnrollVerbDoesNotWait(t *testing.T) {
+	terminal := withBootstrapTerminal(t)
 	shrinkWaitKnobs(t)
 	socket := shortSocket(t)
 	fd := &fakeBootstrapDaemon{resp: daemon.Response{OK: true, URL: "https://login.tailscale.com/a/verb#key=K", ExpiresAt: time.Now().Add(time.Minute).Unix()}}
@@ -488,7 +580,7 @@ func TestBootstrapEnrollVerbDoesNotWait(t *testing.T) {
 	if strings.Contains(out.String(), "waiting for the first enrollment") {
 		t.Fatalf("the verb prints the URL and exits; only the setup flow waits:\n%s", out.String())
 	}
-	if !strings.Contains(out.String(), "https://login.tailscale.com/a/verb") {
+	if !strings.Contains(terminal.String(), "https://login.tailscale.com/a/verb") || strings.Contains(out.String(), "https://login.tailscale.com") {
 		t.Fatalf("the URL must still be printed:\n%s", out.String())
 	}
 	if elapsed := time.Since(start); elapsed > time.Second {
