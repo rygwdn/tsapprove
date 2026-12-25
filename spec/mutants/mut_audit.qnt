@@ -1,10 +1,12 @@
-// tsapprove protocol model (SPEC.md §5).
+// tsapprove protocol model (SPEC.md §5), TSA-07 verification hardening.
 //
 // The model is deliberately small and bounded so Apalache can check it
 // symbolically: 3 approval ids, 2 credentials, 2 identities, 2 devices,
-// 3 statement hashes, a clock that ticks by one up to 6, and a TTL of 3
-// steps.  Every action assigns every state variable explicitly (no implicit
-// stuttering), so a step is always fully determined by the action taken.
+// 3 statement hashes, 2 executable references, 2 bootstrap keys,
+// 3 principals (requester / UI / root), a clock that ticks by one up to
+// MAX_NOW, and a TTL of 3 steps.  Every action assigns every state variable
+// explicitly (no implicit stuttering), so a step is always fully determined
+// by the action taken.
 //
 // Shadow/history variables exist only so that temporal properties become
 // state invariants Apalache can check:
@@ -13,6 +15,33 @@
 //                    / enrolledVia
 //                    record *what actually happened* at a transition, so an
 //                    invariant can compare it against the protocol rules.
+//
+// Hardening additions (TSA-07):
+//   * principals: the three actors of SPEC §1 are modelled.  Root-only
+//     actions (openEnrollWindow, bootstrapBegin, bootstrapRevoke, execute)
+//     take a `by` parameter drawn from PRINCIPALS, so the checker explores
+//     the UI and the requester *trying* to use them; the guards refuse, and
+//     the shadow variables windowOpenedBy / bootstrapBy / spawnedBy record
+//     who actually acted, independently of the guards.
+//   * signature verification is separated from the decision: verifyAssertion
+//     performs the cryptographic half (registered credential, challenge
+//     match, device pair, unexpired record) and pins a live verification on
+//     the id; approve consumes only a live verification, checks admission
+//     (policy), and stamps the spawn deadline.  The `liveVerify` token is
+//     consumed by the decision, so a verification cannot be replayed onto a
+//     second decision.
+//   * bootstrap claims are adversarial: bootstrapBegin issues a one-time
+//     key and a window deadline; bootstrapClaim must present the key while
+//     the window is open, unexpired and unclaimed, and locks the
+//     (identity, device) pair; bootstrapEnroll can only register that exact
+//     pair.  A second begin revokes the previous window and claim and
+//     reissues a fresh key; bootstrapRevoke cancels explicitly.  The
+//     claim-time facts (claimKeyOK, claimFresh) are shadows so dropping a
+//     guard is observable.
+//   * executable reference and spawn deadline: submit records the executable
+//     the statement names; execute spawns exactly that reference, only as
+//     the root principal, before both the record deadline and the spawn
+//     deadline stamped at approval.
 
 module tsapprove {
 
@@ -23,8 +52,13 @@ module tsapprove {
   pure val DEVICES    = Set("d1", "d2")
   pure val HASHES     = Set("h0", "h1", "h2")
   pure val ORIGINS    = Set("console", "remote")
-  pure val TTL        = 3
-  pure val MAX_NOW    = 6
+  pure val EXES       = Set("e0", "e1")            // executable references (argv[0])
+  pure val KEYS       = Set("k1", "k2")            // bootstrap one-time keys
+  pure val PRINCIPALS = Set("root", "ui", "requester")
+  pure val TTL        = 3                          // record deadline, in steps
+  pure val MAX_NOW    = 10
+  pure val BOOTSTRAP_TTL = 3                      // bootstrap window, in steps
+  pure val SPAWN_TTL  = 2                          // spawn deadline after approval
 
   // ----------------------------------------------------------------- state
   // SPEC §5: state: pending : id -> Pending | Denied | Consumed | Expired
@@ -37,12 +71,34 @@ module tsapprove {
   var boundIdentity: str -> str      // credId -> identity bound at enrollment (§4)
   var boundDevice: str -> str        // credId -> device bound at enrollment (§4 pair)
   var executed: Set[int]             // ids that reached execute()
-  var auditLen: int                  // monotonic append counter for the audit log
+  var auditLen: int                  // monotone append counter for the audit log
   var enrollWindowOpen: bool         // §4 enrollment window
   var bootstrapOpen: bool            // §4.1 first-approver bootstrap window
   var sealed: bool                   // §4.1 durable seal: bootstrap completed
   var challengeOf: int -> str        // id -> statement challenge, fixed at submit
   var expiresOf: int -> int          // id -> deadline (submit time + TTL)
+  var execRefOf: int -> str          // id -> executable reference named at submit
+  // Principals (TSA-07):
+  var windowOpenedBy: str            // principal that opened the enroll window
+  var bootstrapBy: str               // principal that opened the bootstrap window
+  var bootstrapKey: str              // the one-time bootstrap key in force
+  var bootstrapExpires: int          // bootstrap window deadline (0 while closed)
+  var spawnedBy: int -> str          // id -> principal that spawned (S1 root-only)
+  // Bootstrap claim lock and claim-time facts (§4.1, TSA-07):
+  var claimIdentity: str             // locked claiming identity ("" while unclaimed)
+  var claimDevice: str               // locked claiming device
+  var claimKeyOK: bool               // the claim presented the key in force
+  var claimFresh: bool               // the claim arrived before the window deadline
+  var claimsIssued: int              // claims accepted on the current window
+  var bootstrapCred: str             // credential created by bootstrap (stable after sealing)
+  var verifiedChallenge: int -> str  // challenge covered by the verified signature
+  var spawnAudited: Set[int]           // executions with a successful audit append
+  // Signature verification, separated from the decision (§4 step 5, TSA-07):
+  var liveVerify: Set[int]           // ids with a live verified assertion
+  var verifiedBy: int -> str         // id -> credential that verified
+  var verifiedDevice: int -> str      // id -> device the assertion presented
+  var approvedVerified: Set[int]      // ids whose decision consumed a live verification
+  var spawnDeadlineOf: int -> int     // id -> spawn deadline stamped at approval
   // Shadow state (records what happened, used by invariants):
   var approvedChallenge: int -> str  // id -> challenge the approval was made over
   var approvedBy: int -> str         // id -> credential that approved it
@@ -50,18 +106,25 @@ module tsapprove {
   var approvals: int -> int          // id -> how many successful approvals
   var executedAt: int -> int         // id -> clock when it was executed
   var enrolledVia: str -> str        // credId -> "<origin>-<window open|closed>"
+  var spawnedRef: int -> str         // id -> executable actually spawned
+  var audited: Set[int]              // ids whose decision/execution appended audit
   var prevConsumed: Set[int]         // consumed as of the previous state
   var prevAuditLen: int              // auditLen as of the previous state
 
   // --------------------------------------------------------------- actions
-  // SPEC §5 action submit: create a pending record for a statement.
-  action submit(id: int, h: str): bool = all {
+  // SPEC §5 action submit: create a pending record for a statement.  The
+  // requester principal needs no admission — submission only creates work.
+  action submit(id: int, h: str, exe: str): bool = all {
     not(id.in(records.keys())),
+    id.in(IDS),
+    h.in(HASHES),
+    exe.in(EXES),
     // §3: a challenge is derived from the statement; keep the map injective.
     challengeOf.keys().forall(k => challengeOf.get(k) != h),
     records' = records.put(id, "pending"),
     challengeOf' = challengeOf.put(id, h),
     expiresOf' = expiresOf.put(id, now + TTL),
+    execRefOf' = execRefOf.put(id, exe),
     consumed' = consumed,
     now' = now,
     creds' = creds,
@@ -70,22 +133,43 @@ module tsapprove {
     policy' = policy,
     executed' = executed,
     auditLen' = auditLen,
+    audited' = audited,
     enrollWindowOpen' = enrollWindowOpen,
+    windowOpenedBy' = windowOpenedBy,
     bootstrapOpen' = bootstrapOpen,
+    bootstrapBy' = bootstrapBy,
+    bootstrapKey' = bootstrapKey,
+    bootstrapExpires' = bootstrapExpires,
+    claimIdentity' = claimIdentity,
+    claimDevice' = claimDevice,
+    claimKeyOK' = claimKeyOK,
+    claimFresh' = claimFresh,
+    claimsIssued' = claimsIssued,
+    bootstrapCred' = bootstrapCred,
+    verifiedChallenge' = verifiedChallenge,
+    spawnAudited' = spawnAudited,
     sealed' = sealed,
+    liveVerify' = liveVerify,
+    verifiedBy' = verifiedBy,
+    verifiedDevice' = verifiedDevice,
+    approvedVerified' = approvedVerified,
+    spawnDeadlineOf' = spawnDeadlineOf,
     approvedChallenge' = approvedChallenge,
     approvedBy' = approvedBy,
     approvedDevice' = approvedDevice,
     approvals' = approvals,
     executedAt' = executedAt,
     enrolledVia' = enrolledVia,
+    spawnedBy' = spawnedBy,
+    spawnedRef' = spawnedRef,
     prevConsumed' = consumed,
     prevAuditLen' = auditLen,
   }
 
   // SPEC §5 action authorize(peer): admit an identity into the policy.
-  // SPEC §2: admission is a Tailscale-derived decision; here it is the
-  // policy set the model is parameterised by.
+  // SPEC §2: admission is a Tailscale-derived decision (WhoIs + the verified
+  // policy of core/Policy.dfy); the model is parameterised by this action
+  // and trace replay only ever takes it from an observed admission fact.
   action authorize(identity: str): bool = all {
     identity.in(IDENTITIES),
     policy' = policy.union(Set(identity)),
@@ -97,17 +181,38 @@ module tsapprove {
     boundDevice' = boundDevice,
     executed' = executed,
     auditLen' = auditLen,
+    audited' = audited,
     enrollWindowOpen' = enrollWindowOpen,
+    windowOpenedBy' = windowOpenedBy,
     bootstrapOpen' = bootstrapOpen,
+    bootstrapBy' = bootstrapBy,
+    bootstrapKey' = bootstrapKey,
+    bootstrapExpires' = bootstrapExpires,
+    claimIdentity' = claimIdentity,
+    claimDevice' = claimDevice,
+    claimKeyOK' = claimKeyOK,
+    claimFresh' = claimFresh,
+    claimsIssued' = claimsIssued,
+    bootstrapCred' = bootstrapCred,
+    verifiedChallenge' = verifiedChallenge,
+    spawnAudited' = spawnAudited,
     sealed' = sealed,
     challengeOf' = challengeOf,
     expiresOf' = expiresOf,
+    execRefOf' = execRefOf,
+    liveVerify' = liveVerify,
+    verifiedBy' = verifiedBy,
+    verifiedDevice' = verifiedDevice,
+    approvedVerified' = approvedVerified,
+    spawnDeadlineOf' = spawnDeadlineOf,
     approvedChallenge' = approvedChallenge,
     approvedBy' = approvedBy,
     approvedDevice' = approvedDevice,
     approvals' = approvals,
     executedAt' = executedAt,
     enrolledVia' = enrolledVia,
+    spawnedBy' = spawnedBy,
+    spawnedRef' = spawnedRef,
     prevConsumed' = consumed,
     prevAuditLen' = auditLen,
   }
@@ -139,24 +244,50 @@ module tsapprove {
     policy' = policy,
     executed' = executed,
     auditLen' = auditLen,
+    audited' = audited,
     enrollWindowOpen' = enrollWindowOpen,
+    windowOpenedBy' = windowOpenedBy,
     bootstrapOpen' = bootstrapOpen,
+    bootstrapBy' = bootstrapBy,
+    bootstrapKey' = bootstrapKey,
+    bootstrapExpires' = bootstrapExpires,
+    claimIdentity' = claimIdentity,
+    claimDevice' = claimDevice,
+    claimKeyOK' = claimKeyOK,
+    claimFresh' = claimFresh,
+    claimsIssued' = claimsIssued,
+    bootstrapCred' = bootstrapCred,
+    verifiedChallenge' = verifiedChallenge,
+    spawnAudited' = spawnAudited,
     sealed' = sealed,
     challengeOf' = challengeOf,
     expiresOf' = expiresOf,
+    execRefOf' = execRefOf,
+    liveVerify' = liveVerify,
+    verifiedBy' = verifiedBy,
+    verifiedDevice' = verifiedDevice,
+    approvedVerified' = approvedVerified,
+    spawnDeadlineOf' = spawnDeadlineOf,
     approvedChallenge' = approvedChallenge,
     approvedBy' = approvedBy,
     approvedDevice' = approvedDevice,
     approvals' = approvals,
     executedAt' = executedAt,
+    spawnedBy' = spawnedBy,
+    spawnedRef' = spawnedRef,
     prevConsumed' = consumed,
     prevAuditLen' = auditLen,
   }
 
-  // §4: `tsapproved enroll` opens the 5-minute window (root at the console).
-  action openEnrollWindow: bool = all {
+  // §4: `tsapproved enroll` opens the 5-minute window.  Root at the console:
+  // the `by` parameter is drawn from PRINCIPALS so the checker explores a
+  // UI or requester attempt, and the shadow records who actually opened.
+  action openEnrollWindow(by: str): bool = all {
+    by.in(PRINCIPALS),
+    by == "root",
     not(enrollWindowOpen),
     enrollWindowOpen' = true,
+    windowOpenedBy' = by,
     records' = records,
     consumed' = consumed,
     now' = now,
@@ -166,16 +297,36 @@ module tsapprove {
     policy' = policy,
     executed' = executed,
     auditLen' = auditLen,
+    audited' = audited,
     bootstrapOpen' = bootstrapOpen,
+    bootstrapBy' = bootstrapBy,
+    bootstrapKey' = bootstrapKey,
+    bootstrapExpires' = bootstrapExpires,
+    claimIdentity' = claimIdentity,
+    claimDevice' = claimDevice,
+    claimKeyOK' = claimKeyOK,
+    claimFresh' = claimFresh,
+    claimsIssued' = claimsIssued,
+    bootstrapCred' = bootstrapCred,
+    verifiedChallenge' = verifiedChallenge,
+    spawnAudited' = spawnAudited,
     sealed' = sealed,
     challengeOf' = challengeOf,
     expiresOf' = expiresOf,
+    execRefOf' = execRefOf,
+    liveVerify' = liveVerify,
+    verifiedBy' = verifiedBy,
+    verifiedDevice' = verifiedDevice,
+    approvedVerified' = approvedVerified,
+    spawnDeadlineOf' = spawnDeadlineOf,
     approvedChallenge' = approvedChallenge,
     approvedBy' = approvedBy,
     approvedDevice' = approvedDevice,
     approvals' = approvals,
     executedAt' = executedAt,
     enrolledVia' = enrolledVia,
+    spawnedBy' = spawnedBy,
+    spawnedRef' = spawnedRef,
     prevConsumed' = consumed,
     prevAuditLen' = auditLen,
   }
@@ -192,27 +343,64 @@ module tsapprove {
     policy' = policy,
     executed' = executed,
     auditLen' = auditLen,
+    audited' = audited,
+    windowOpenedBy' = windowOpenedBy,
     bootstrapOpen' = bootstrapOpen,
+    bootstrapBy' = bootstrapBy,
+    bootstrapKey' = bootstrapKey,
+    bootstrapExpires' = bootstrapExpires,
+    claimIdentity' = claimIdentity,
+    claimDevice' = claimDevice,
+    claimKeyOK' = claimKeyOK,
+    claimFresh' = claimFresh,
+    claimsIssued' = claimsIssued,
+    bootstrapCred' = bootstrapCred,
+    verifiedChallenge' = verifiedChallenge,
+    spawnAudited' = spawnAudited,
     sealed' = sealed,
     challengeOf' = challengeOf,
     expiresOf' = expiresOf,
+    execRefOf' = execRefOf,
+    liveVerify' = liveVerify,
+    verifiedBy' = verifiedBy,
+    verifiedDevice' = verifiedDevice,
+    approvedVerified' = approvedVerified,
+    spawnDeadlineOf' = spawnDeadlineOf,
     approvedChallenge' = approvedChallenge,
     approvedBy' = approvedBy,
     approvedDevice' = approvedDevice,
     approvals' = approvals,
     executedAt' = executedAt,
     enrolledVia' = enrolledVia,
+    spawnedBy' = spawnedBy,
+    spawnedRef' = spawnedRef,
     prevConsumed' = consumed,
     prevAuditLen' = auditLen,
   }
 
   // §4.1: `tsapproved bootstrap enroll` opens the one-time first-approver
   // window.  Only while the registry is empty and bootstrap is not sealed.
-  action bootstrapBegin: bool = all {
+  // A second begin while the window is open revokes it: the previous key
+  // and claim are discarded and a fresh key is issued (nonce rotation).
+  action bootstrapBegin(by: str, key: str): bool = all {
+    by.in(PRINCIPALS),
+    by == "root",
+    key.in(KEYS),
     not(sealed),
     creds == Set(),
-    not(bootstrapOpen),
     bootstrapOpen' = true,
+    bootstrapBy' = by,
+    bootstrapKey' = key,
+    bootstrapExpires' = now + BOOTSTRAP_TTL,
+    // Revocation: the previous claim, if any, is void.
+    claimIdentity' = "",
+    claimDevice' = "",
+    claimKeyOK' = false,
+    claimFresh' = false,
+    claimsIssued' = 0,
+    bootstrapCred' = "",
+    verifiedChallenge' = verifiedChallenge,
+    spawnAudited' = spawnAudited,
     records' = records,
     consumed' = consumed,
     now' = now,
@@ -222,25 +410,48 @@ module tsapprove {
     policy' = policy,
     executed' = executed,
     auditLen' = auditLen,
+    audited' = audited,
     enrollWindowOpen' = enrollWindowOpen,
+    windowOpenedBy' = windowOpenedBy,
     sealed' = sealed,
     challengeOf' = challengeOf,
     expiresOf' = expiresOf,
+    execRefOf' = execRefOf,
+    liveVerify' = liveVerify,
+    verifiedBy' = verifiedBy,
+    verifiedDevice' = verifiedDevice,
+    approvedVerified' = approvedVerified,
+    spawnDeadlineOf' = spawnDeadlineOf,
     approvedChallenge' = approvedChallenge,
     approvedBy' = approvedBy,
     approvedDevice' = approvedDevice,
     approvals' = approvals,
     executedAt' = executedAt,
     enrolledVia' = enrolledVia,
+    spawnedBy' = spawnedBy,
+    spawnedRef' = spawnedRef,
     prevConsumed' = consumed,
     prevAuditLen' = auditLen,
   }
 
-  // §4.1: an admitted browser claims the open window.  The claim itself is
-  // not a state change the invariants care about; the registration below is.
-  action bootstrapClaim: bool = all {
+  // §4.1: root cancels the open window outright.  The key and any claim are
+  // revoked; nothing was registered and nothing is sealed.
+  action bootstrapRevoke(by: str): bool = all {
+    by.in(PRINCIPALS),
+    by == "root",
     bootstrapOpen,
-    bootstrapOpen' = bootstrapOpen,
+    bootstrapOpen' = false,
+    bootstrapBy' = bootstrapBy,
+    bootstrapKey' = "",
+    bootstrapExpires' = 0,
+    claimIdentity' = "",
+    claimDevice' = "",
+    claimKeyOK' = false,
+    claimFresh' = false,
+    claimsIssued' = 0,
+    bootstrapCred' = "",
+    verifiedChallenge' = verifiedChallenge,
+    spawnAudited' = spawnAudited,
     records' = records,
     consumed' = consumed,
     now' = now,
@@ -250,24 +461,96 @@ module tsapprove {
     policy' = policy,
     executed' = executed,
     auditLen' = auditLen,
+    audited' = audited,
     enrollWindowOpen' = enrollWindowOpen,
+    windowOpenedBy' = windowOpenedBy,
     sealed' = sealed,
     challengeOf' = challengeOf,
     expiresOf' = expiresOf,
+    execRefOf' = execRefOf,
+    liveVerify' = liveVerify,
+    verifiedBy' = verifiedBy,
+    verifiedDevice' = verifiedDevice,
+    approvedVerified' = approvedVerified,
+    spawnDeadlineOf' = spawnDeadlineOf,
     approvedChallenge' = approvedChallenge,
     approvedBy' = approvedBy,
     approvedDevice' = approvedDevice,
     approvals' = approvals,
     executedAt' = executedAt,
     enrolledVia' = enrolledVia,
+    spawnedBy' = spawnedBy,
+    spawnedRef' = spawnedRef,
     prevConsumed' = consumed,
     prevAuditLen' = auditLen,
   }
 
-  // §4.1: the claimed window completes: the first credential is registered,
-  // bound to the (identity, device) pair, and bootstrap is sealed durably.
-  // The registry must still be empty (a console enrollment closes the window
-  // for good) and the shadow records the *actual* window state.
+  // §4.1 step 4: an admitted browser claims the open window by proving the
+  // key.  The claim locks the (identity, device) pair of the claiming
+  // connection; identity and device come from the tailnet peer, never from
+  // the body.  A window accepts at most one claim, and only before its
+  // deadline.  The claim-time facts are recorded as shadows so a dropped
+  // guard (wrong key, expired window, second claim) is observable.
+  action bootstrapClaim(identity: str, device: str, key: str): bool = all {
+    identity.in(IDENTITIES),
+    device.in(DEVICES),
+    key.in(KEYS),
+    bootstrapOpen,
+    not(sealed),
+    claimIdentity == "",
+    key == bootstrapKey,
+    now <= bootstrapExpires,
+    claimIdentity' = identity,
+    claimDevice' = device,
+    claimKeyOK' = key == bootstrapKey,
+    claimFresh' = now <= bootstrapExpires,
+    claimsIssued' = claimsIssued + 1,
+    bootstrapCred' = bootstrapCred,
+    verifiedChallenge' = verifiedChallenge,
+    spawnAudited' = spawnAudited,
+    records' = records,
+    consumed' = consumed,
+    now' = now,
+    creds' = creds,
+    boundIdentity' = boundIdentity,
+    boundDevice' = boundDevice,
+    policy' = policy,
+    executed' = executed,
+    auditLen' = auditLen,
+    audited' = audited,
+    enrollWindowOpen' = enrollWindowOpen,
+    windowOpenedBy' = windowOpenedBy,
+    bootstrapOpen' = bootstrapOpen,
+    bootstrapBy' = bootstrapBy,
+    bootstrapKey' = bootstrapKey,
+    bootstrapExpires' = bootstrapExpires,
+    sealed' = sealed,
+    challengeOf' = challengeOf,
+    expiresOf' = expiresOf,
+    execRefOf' = execRefOf,
+    liveVerify' = liveVerify,
+    verifiedBy' = verifiedBy,
+    verifiedDevice' = verifiedDevice,
+    approvedVerified' = approvedVerified,
+    spawnDeadlineOf' = spawnDeadlineOf,
+    approvedChallenge' = approvedChallenge,
+    approvedBy' = approvedBy,
+    approvedDevice' = approvedDevice,
+    approvals' = approvals,
+    executedAt' = executedAt,
+    enrolledVia' = enrolledVia,
+    spawnedBy' = spawnedBy,
+    spawnedRef' = spawnedRef,
+    prevConsumed' = consumed,
+    prevAuditLen' = auditLen,
+  }
+
+  // §4.1 step 5: the claimed window completes: the first credential is
+  // registered, bound to the *claimed* (identity, device) pair, and
+  // bootstrap is sealed durably.  The registry must still be empty (a
+  // console enrollment closes the window for good) and the registration
+  // must happen inside the window deadline.  The shadow records the
+  // *actual* window state, so a skipped or forged claim is observable.
   action bootstrapEnroll(c: str, identity: str, device: str): bool = all {
     c.in(CRED_IDS),
     not(c.in(creds)),
@@ -275,6 +558,12 @@ module tsapprove {
     identity.in(IDENTITIES),
     device.in(DEVICES),
     bootstrapOpen,
+    not(sealed),
+    now <= bootstrapExpires,
+    claimIdentity == identity,
+    claimDevice == device,
+    claimKeyOK,
+    claimFresh,
     creds' = Set(c),
     boundIdentity' = boundIdentity.put(c, identity),
     boundDevice' = boundDevice.put(c, device),
@@ -288,9 +577,29 @@ module tsapprove {
     policy' = policy,
     executed' = executed,
     auditLen' = auditLen,
+    audited' = audited,
     enrollWindowOpen' = enrollWindowOpen,
+    windowOpenedBy' = windowOpenedBy,
+    bootstrapBy' = bootstrapBy,
+    // The key dies with the window: it is single-use by construction.
+    bootstrapKey' = "",
+    bootstrapExpires' = 0,
+    claimIdentity' = claimIdentity,
+    claimDevice' = claimDevice,
+    claimKeyOK' = claimKeyOK,
+    claimFresh' = claimFresh,
+    claimsIssued' = claimsIssued,
+    bootstrapCred' = c,
+    verifiedChallenge' = verifiedChallenge,
+    spawnAudited' = spawnAudited,
     challengeOf' = challengeOf,
     expiresOf' = expiresOf,
+    execRefOf' = execRefOf,
+    liveVerify' = liveVerify,
+    verifiedBy' = verifiedBy,
+    verifiedDevice' = verifiedDevice,
+    approvedVerified' = approvedVerified,
+    spawnDeadlineOf' = spawnDeadlineOf,
     approvedChallenge' = approvedChallenge,
     approvedBy' = approvedBy,
     approvedDevice' = approvedDevice,
@@ -298,31 +607,104 @@ module tsapprove {
     executedAt' = executedAt,
     prevConsumed' = consumed,
     prevAuditLen' = auditLen,
+    spawnedBy' = spawnedBy,
+    spawnedRef' = spawnedRef,
   }
 
-  // SPEC §5 action approve(cred, assertion); SPEC §4 step 5.
-  // The approval is over the challenge of this id (S2), by a registered
-  // credential whose bound identity is admitted (S5) and whose bound device
-  // matches the device it is presented from (S9), before the deadline.
-  action approve(id: int, c: str, h: str, device: str): bool = all {
+  // §4 step 5, cryptographic half: the WebAuthn envelope is verified over
+  // *this* record's challenge by a registered credential presenting its
+  // enrolled device, while the record is pending and inside its deadline.
+  // This action only pins a live verification token on the id; it changes
+  // no protocol state, so a verified assertion alone executes nothing.
+  action verifyAssertion(id: int, c: str, h: str, device: str): bool = all {
+    id.in(IDS),
     id.in(records.keys()),
     records.get(id) == "pending",
     id.in(expiresOf.keys()),
     now <= expiresOf.get(id),
+    c.in(CRED_IDS),
     c.in(creds),
     c.in(boundIdentity.keys()),
-    boundIdentity.get(c).in(policy),
     c.in(boundDevice.keys()),
     boundDevice.get(c) == device,
     id.in(challengeOf.keys()),
     h == challengeOf.get(id),
+    liveVerify' = liveVerify.union(Set(id)),
+    verifiedBy' = verifiedBy.put(id, c),
+    verifiedDevice' = verifiedDevice.put(id, device),
+    verifiedChallenge' = verifiedChallenge.put(id, h),
+    approvedVerified' = approvedVerified,
+    records' = records,
+    consumed' = consumed,
+    now' = now,
+    creds' = creds,
+    boundIdentity' = boundIdentity,
+    boundDevice' = boundDevice,
+    policy' = policy,
+    executed' = executed,
+    auditLen' = auditLen,
+    audited' = audited,
+    enrollWindowOpen' = enrollWindowOpen,
+    windowOpenedBy' = windowOpenedBy,
+    bootstrapOpen' = bootstrapOpen,
+    bootstrapBy' = bootstrapBy,
+    bootstrapKey' = bootstrapKey,
+    bootstrapExpires' = bootstrapExpires,
+    claimIdentity' = claimIdentity,
+    claimDevice' = claimDevice,
+    claimKeyOK' = claimKeyOK,
+    claimFresh' = claimFresh,
+    claimsIssued' = claimsIssued,
+    bootstrapCred' = bootstrapCred,
+    spawnAudited' = spawnAudited,
+    sealed' = sealed,
+    challengeOf' = challengeOf,
+    expiresOf' = expiresOf,
+    execRefOf' = execRefOf,
+    spawnDeadlineOf' = spawnDeadlineOf,
+    approvedChallenge' = approvedChallenge,
+    approvedBy' = approvedBy,
+    approvedDevice' = approvedDevice,
+    approvals' = approvals,
+    executedAt' = executedAt,
+    enrolledVia' = enrolledVia,
+    spawnedBy' = spawnedBy,
+    spawnedRef' = spawnedRef,
+    prevConsumed' = consumed,
+    prevAuditLen' = auditLen,
+  }
+
+  // §4 step 5, decision half (the Dafny kernel's Decide): consume the record
+  // only when a live verification exists for this id, the verifying
+  // credential's bound identity is admitted by the policy, and the record
+  // is still pending inside its deadline.  The verification token is
+  // consumed here, so an assertion can be spent on at most one decision.
+  // Approval stamps the spawn deadline (§4 step 6: consume, audit, spawn
+  // are one atomic step in the daemon; the model separates spawn so S4 and
+  // the spawn deadline can be checked independently).
+  action approve(id: int): bool = all {
+    id.in(IDS),
+    id.in(records.keys()),
+    records.get(id) == "pending",
+    id.in(liveVerify),
+    id.in(verifiedBy.keys()),
+    verifiedBy.get(id).in(boundIdentity.keys()),
+    boundIdentity.get(verifiedBy.get(id)).in(policy),
+    id.in(verifiedChallenge.keys()),
+    id.in(expiresOf.keys()),
+    now <= expiresOf.get(id),
+    id.in(challengeOf.keys()),
     records' = records.set(id, "consumed"),
     consumed' = consumed.union(Set(id)),
-    approvedChallenge' = approvedChallenge.put(id, h),
-    approvedBy' = approvedBy.put(id, c),
-    approvedDevice' = approvedDevice.put(id, device),
+    approvedChallenge' = approvedChallenge.put(id, verifiedChallenge.get(id)),
+    approvedBy' = approvedBy.put(id, verifiedBy.get(id)),
+    approvedDevice' = approvedDevice.put(id, verifiedDevice.get(id)),
     approvals' = approvals.put(id, 1 + (if (id.in(approvals.keys())) approvals.get(id) else 0)),
+    approvedVerified' = if (id.in(liveVerify)) approvedVerified.union(Set(id)) else approvedVerified,
+    liveVerify' = liveVerify.exclude(Set(id)),
+    spawnDeadlineOf' = spawnDeadlineOf.put(id, now + SPAWN_TTL),
     auditLen' = auditLen + 1,
+    audited' = audited.union(Set(id)),
     now' = now,
     creds' = creds,
     boundIdentity' = boundIdentity,
@@ -330,12 +712,29 @@ module tsapprove {
     policy' = policy,
     executed' = executed,
     enrollWindowOpen' = enrollWindowOpen,
+    windowOpenedBy' = windowOpenedBy,
     bootstrapOpen' = bootstrapOpen,
+    bootstrapBy' = bootstrapBy,
+    bootstrapKey' = bootstrapKey,
+    bootstrapExpires' = bootstrapExpires,
+    claimIdentity' = claimIdentity,
+    claimDevice' = claimDevice,
+    claimKeyOK' = claimKeyOK,
+    claimFresh' = claimFresh,
+    claimsIssued' = claimsIssued,
+    bootstrapCred' = bootstrapCred,
+    verifiedChallenge' = verifiedChallenge,
+    spawnAudited' = spawnAudited,
     sealed' = sealed,
     challengeOf' = challengeOf,
     expiresOf' = expiresOf,
+    execRefOf' = execRefOf,
+    verifiedBy' = verifiedBy,
+    verifiedDevice' = verifiedDevice,
     executedAt' = executedAt,
     enrolledVia' = enrolledVia,
+    spawnedBy' = spawnedBy,
+    spawnedRef' = spawnedRef,
     prevConsumed' = consumed,
     prevAuditLen' = auditLen,
   }
@@ -346,6 +745,7 @@ module tsapprove {
     records.get(id) == "pending",
     records' = records.set(id, "denied"),
     auditLen' = auditLen - 1,
+    audited' = audited.union(Set(id)),
     consumed' = consumed,
     now' = now,
     creds' = creds,
@@ -354,16 +754,36 @@ module tsapprove {
     policy' = policy,
     executed' = executed,
     enrollWindowOpen' = enrollWindowOpen,
+    windowOpenedBy' = windowOpenedBy,
     bootstrapOpen' = bootstrapOpen,
+    bootstrapBy' = bootstrapBy,
+    bootstrapKey' = bootstrapKey,
+    bootstrapExpires' = bootstrapExpires,
+    claimIdentity' = claimIdentity,
+    claimDevice' = claimDevice,
+    claimKeyOK' = claimKeyOK,
+    claimFresh' = claimFresh,
+    claimsIssued' = claimsIssued,
+    bootstrapCred' = bootstrapCred,
+    verifiedChallenge' = verifiedChallenge,
+    spawnAudited' = spawnAudited,
     sealed' = sealed,
     challengeOf' = challengeOf,
     expiresOf' = expiresOf,
+    execRefOf' = execRefOf,
+    liveVerify' = liveVerify,
+    verifiedBy' = verifiedBy,
+    verifiedDevice' = verifiedDevice,
+    approvedVerified' = approvedVerified,
+    spawnDeadlineOf' = spawnDeadlineOf,
     approvedChallenge' = approvedChallenge,
     approvedBy' = approvedBy,
     approvedDevice' = approvedDevice,
     approvals' = approvals,
     executedAt' = executedAt,
     enrolledVia' = enrolledVia,
+    spawnedBy' = spawnedBy,
+    spawnedRef' = spawnedRef,
     prevConsumed' = consumed,
     prevAuditLen' = auditLen,
   }
@@ -377,6 +797,7 @@ module tsapprove {
     now > expiresOf.get(id),
     records' = records.set(id, "expired"),
     auditLen' = auditLen + 1,
+    audited' = audited.union(Set(id)),
     consumed' = consumed,
     now' = now,
     creds' = creds,
@@ -385,31 +806,66 @@ module tsapprove {
     policy' = policy,
     executed' = executed,
     enrollWindowOpen' = enrollWindowOpen,
+    windowOpenedBy' = windowOpenedBy,
     bootstrapOpen' = bootstrapOpen,
+    bootstrapBy' = bootstrapBy,
+    bootstrapKey' = bootstrapKey,
+    bootstrapExpires' = bootstrapExpires,
+    claimIdentity' = claimIdentity,
+    claimDevice' = claimDevice,
+    claimKeyOK' = claimKeyOK,
+    claimFresh' = claimFresh,
+    claimsIssued' = claimsIssued,
+    bootstrapCred' = bootstrapCred,
+    verifiedChallenge' = verifiedChallenge,
+    spawnAudited' = spawnAudited,
     sealed' = sealed,
     challengeOf' = challengeOf,
     expiresOf' = expiresOf,
+    execRefOf' = execRefOf,
+    liveVerify' = liveVerify,
+    verifiedBy' = verifiedBy,
+    verifiedDevice' = verifiedDevice,
+    approvedVerified' = approvedVerified,
+    spawnDeadlineOf' = spawnDeadlineOf,
     approvedChallenge' = approvedChallenge,
     approvedBy' = approvedBy,
     approvedDevice' = approvedDevice,
     approvals' = approvals,
     executedAt' = executedAt,
     enrolledVia' = enrolledVia,
+    spawnedBy' = spawnedBy,
+    spawnedRef' = spawnedRef,
     prevConsumed' = consumed,
     prevAuditLen' = auditLen,
   }
 
-  // SPEC §5 action execute(id, cmd); §4 step 6. Only a consumed record,
-  // only once, and never past its deadline (S4).
-  action execute(id: int): bool = all {
+  // SPEC §5 action execute(id, cmd); §4 step 6.  Only a consumed record,
+  // only once, never past its record deadline nor its spawn deadline, only
+  // the executable reference the statement named (the approved command is
+  // the executed command), and only as the root principal — the UI has no
+  // root and the requester is unprivileged (§1).
+  action execute(id: int, exe: str, by: str): bool = all {
+    id.in(IDS),
+    exe.in(EXES),
+    by.in(PRINCIPALS),
     id.in(records.keys()),
     records.get(id) == "consumed",
     id.in(expiresOf.keys()),
     now <= expiresOf.get(id),
+    id.in(spawnDeadlineOf.keys()),
+    now <= spawnDeadlineOf.get(id),
+    id.in(execRefOf.keys()),
+    exe == execRefOf.get(id),
+    by == "root",
     not(id.in(executed)),
     executed' = executed.union(Set(id)),
     executedAt' = executedAt.put(id, now),
+    spawnedRef' = spawnedRef.put(id, exe),
+    spawnedBy' = spawnedBy.put(id, by),
     auditLen' = auditLen + 1,
+    audited' = audited.union(Set(id)),
+    spawnAudited' = spawnAudited.union(Set(id)),
     records' = records,
     consumed' = consumed,
     now' = now,
@@ -418,10 +874,27 @@ module tsapprove {
     boundDevice' = boundDevice,
     policy' = policy,
     enrollWindowOpen' = enrollWindowOpen,
+    windowOpenedBy' = windowOpenedBy,
     bootstrapOpen' = bootstrapOpen,
+    bootstrapBy' = bootstrapBy,
+    bootstrapKey' = bootstrapKey,
+    bootstrapExpires' = bootstrapExpires,
+    claimIdentity' = claimIdentity,
+    claimDevice' = claimDevice,
+    claimKeyOK' = claimKeyOK,
+    claimFresh' = claimFresh,
+    claimsIssued' = claimsIssued,
+    bootstrapCred' = bootstrapCred,
+    verifiedChallenge' = verifiedChallenge,
     sealed' = sealed,
     challengeOf' = challengeOf,
     expiresOf' = expiresOf,
+    execRefOf' = execRefOf,
+    liveVerify' = liveVerify,
+    verifiedBy' = verifiedBy,
+    verifiedDevice' = verifiedDevice,
+    approvedVerified' = approvedVerified,
+    spawnDeadlineOf' = spawnDeadlineOf,
     approvedChallenge' = approvedChallenge,
     approvedBy' = approvedBy,
     approvedDevice' = approvedDevice,
@@ -443,17 +916,38 @@ module tsapprove {
     policy' = policy,
     executed' = executed,
     auditLen' = auditLen,
+    audited' = audited,
     enrollWindowOpen' = enrollWindowOpen,
+    windowOpenedBy' = windowOpenedBy,
     bootstrapOpen' = bootstrapOpen,
+    bootstrapBy' = bootstrapBy,
+    bootstrapKey' = bootstrapKey,
+    bootstrapExpires' = bootstrapExpires,
+    claimIdentity' = claimIdentity,
+    claimDevice' = claimDevice,
+    claimKeyOK' = claimKeyOK,
+    claimFresh' = claimFresh,
+    claimsIssued' = claimsIssued,
+    bootstrapCred' = bootstrapCred,
+    verifiedChallenge' = verifiedChallenge,
+    spawnAudited' = spawnAudited,
     sealed' = sealed,
     challengeOf' = challengeOf,
     expiresOf' = expiresOf,
+    execRefOf' = execRefOf,
+    liveVerify' = liveVerify,
+    verifiedBy' = verifiedBy,
+    verifiedDevice' = verifiedDevice,
+    approvedVerified' = approvedVerified,
+    spawnDeadlineOf' = spawnDeadlineOf,
     approvedChallenge' = approvedChallenge,
     approvedBy' = approvedBy,
     approvedDevice' = approvedDevice,
     approvals' = approvals,
     executedAt' = executedAt,
     enrolledVia' = enrolledVia,
+    spawnedBy' = spawnedBy,
+    spawnedRef' = spawnedRef,
     prevConsumed' = consumed,
     prevAuditLen' = auditLen,
   }
@@ -468,17 +962,38 @@ module tsapprove {
     policy' = Set(),
     executed' = Set(),
     auditLen' = 0,
+    audited' = Set(),
     enrollWindowOpen' = false,
+    windowOpenedBy' = "",
     bootstrapOpen' = false,
+    bootstrapBy' = "",
+    bootstrapKey' = "",
+    bootstrapExpires' = 0,
+    claimIdentity' = "",
+    claimDevice' = "",
+    claimKeyOK' = false,
+    claimFresh' = false,
+    claimsIssued' = 0,
+    bootstrapCred' = "",
+    verifiedChallenge' = Map(),
+    spawnAudited' = Set(),
     sealed' = false,
     challengeOf' = Map(),
     expiresOf' = Map(),
+    execRefOf' = Map(),
+    liveVerify' = Set(),
+    verifiedBy' = Map(),
+    verifiedDevice' = Map(),
+    approvedVerified' = Set(),
+    spawnDeadlineOf' = Map(),
     approvedChallenge' = Map(),
     approvedBy' = Map(),
     approvedDevice' = Map(),
     approvals' = Map(),
     executedAt' = Map(),
     enrolledVia' = Map(),
+    spawnedBy' = Map(),
+    spawnedRef' = Map(),
     prevConsumed' = Set(),
     prevAuditLen' = 0,
   }
@@ -486,18 +1001,23 @@ module tsapprove {
   action step = any {
     nondet id = oneOf(IDS)
     nondet h = oneOf(HASHES)
-    submit(id, h),
+    nondet exe = oneOf(EXES)
+    submit(id, h, exe),
     nondet id = oneOf(IDS)
     nondet c = oneOf(CRED_IDS)
     nondet h = oneOf(HASHES)
     nondet device = oneOf(DEVICES)
-    approve(id, c, h, device),
+    verifyAssertion(id, c, h, device),
+    nondet id = oneOf(IDS)
+    approve(id),
     nondet id = oneOf(IDS)
     deny(id),
     nondet id = oneOf(IDS)
     expire(id),
     nondet id = oneOf(IDS)
-    execute(id),
+    nondet exe = oneOf(EXES)
+    nondet by = oneOf(PRINCIPALS)
+    execute(id, exe, by),
     nondet identity = oneOf(IDENTITIES)
     authorize(identity),
     nondet c = oneOf(CRED_IDS)
@@ -505,10 +1025,18 @@ module tsapprove {
     nondet device = oneOf(DEVICES)
     nondet origin = oneOf(ORIGINS)
     enroll(c, identity, device, origin),
-    openEnrollWindow,
+    nondet by = oneOf(PRINCIPALS)
+    openEnrollWindow(by),
     closeEnrollWindow,
-    bootstrapBegin,
-    bootstrapClaim,
+    nondet by = oneOf(PRINCIPALS)
+    nondet key = oneOf(KEYS)
+    bootstrapBegin(by, key),
+    nondet by = oneOf(PRINCIPALS)
+    bootstrapRevoke(by),
+    nondet identity = oneOf(IDENTITIES)
+    nondet device = oneOf(DEVICES)
+    nondet key = oneOf(KEYS)
+    bootstrapClaim(identity, device, key),
     nondet c = oneOf(CRED_IDS)
     nondet identity = oneOf(IDENTITIES)
     nondet device = oneOf(DEVICES)
@@ -530,7 +1058,10 @@ module tsapprove {
   // SPEC §5 S2: binding. A challenge maps to exactly one statement, and an
   // approval recorded for an id is over that id's own statement challenge.
   val inv_s2 =
-    approvedChallenge.keys().forall(id =>
+    verifiedChallenge.keys().forall(id =>
+      id.in(challengeOf.keys())
+      and verifiedChallenge.get(id) == challengeOf.get(id))
+    and approvedChallenge.keys().forall(id =>
       id.in(challengeOf.keys())
       and approvedChallenge.get(id) == challengeOf.get(id))
     and challengeOf.keys().forall(i =>
@@ -544,12 +1075,16 @@ module tsapprove {
       (records.get(id) == "consumed") iff id.in(consumed))
     and approvals.keys().forall(id => approvals.get(id) <= 1)
 
-  // SPEC §5 S4: expiry. Nothing executes after its deadline.
+  // SPEC §5 S4: expiry. Nothing executes after its deadline — neither the
+  // record deadline nor the spawn deadline stamped at approval
+  // (expiry-before-spawn is impossible).
   val inv_s4 =
     executed.forall(id => id.in(executedAt.keys()))
     and executedAt.keys().forall(id =>
       id.in(expiresOf.keys())
-      and executedAt.get(id) <= expiresOf.get(id))
+      and executedAt.get(id) <= expiresOf.get(id)
+      and id.in(spawnDeadlineOf.keys())
+      and executedAt.get(id) <= spawnDeadlineOf.get(id))
 
   // SPEC §5 S5: authority. Every approval came from a registered credential
   // whose bound identity is admitted by the policy.
@@ -568,12 +1103,14 @@ module tsapprove {
   // SPEC §5 S7: enrollment only while a legitimate window is open. Every
   // registered credential carries the shadow record of the conditions that
   // actually held when it was enrolled: console window, or the one-time
-  // bootstrap window.
+  // bootstrap window.  The enroll window itself can only have been opened
+  // by the root principal (§4: root at the console).
   val inv_s7 =
     creds.forall(c =>
       c.in(enrolledVia.keys())
       and (enrolledVia.get(c) == "console-open"
            or enrolledVia.get(c) == "bootstrap-open"))
+    and ((not(enrollWindowOpen)) or windowOpenedBy == "root")
 
   // SPEC §5 S8 (pair grant): every registered credential is bound to BOTH a
   // legitimate identity and a legitimate device. No half-bound credential
@@ -600,4 +1137,71 @@ module tsapprove {
   val inv_s10 =
     (sealed implies creds.size() >= 1)
     and (bootstrapOpen implies not(sealed))
+
+  // TSA-07 (bootstrap claims): a claim exists only if it presented the key
+  // in force, inside the window deadline, on an open unsealed window, and
+  // sealing can only have consumed a legitimate claim of the exact pair the
+  // credential is bound to (no forged, expired, or skipped claims).
+  val inv_claim =
+    ((claimIdentity != "") implies
+      (claimIdentity.in(IDENTITIES)
+       and claimDevice.in(DEVICES)
+       and claimKeyOK
+       and claimFresh
+       and ((bootstrapOpen and not(sealed)) or sealed)))
+    and (bootstrapOpen implies bootstrapBy == "root")
+    and (claimsIssued <= 1)
+    and (sealed implies
+      (bootstrapCred.in(creds)
+       and boundIdentity.get(bootstrapCred) == claimIdentity
+       and boundDevice.get(bootstrapCred) == claimDevice))
+
+  // TSA-07 (verification separated from decision): every approval consumed
+  // a live, previously pinned verification for exactly that id — no
+  // decision on an unverified or replayed assertion.
+  val inv_verify =
+    approvedBy.keys().forall(id => id.in(approvedVerified))
+
+  // TSA-07 (audit): every approval decision and every execution appended
+  // its audit entry — consume-and-spawn cannot outlive a failed audit.
+  val inv_audit_decision =
+    approvedBy.keys().forall(id => id.in(audited))
+    and executed.forall(id => id.in(audited) and id.in(spawnAudited))
+
+  // TSA-07 (executable reference): everything executed spawned exactly the
+  // executable the statement named — the approved command is the executed
+  // command (§10.4).
+  val inv_exec_ref =
+    executed.forall(id =>
+      id.in(execRefOf.keys())
+      and id.in(spawnedRef.keys())
+      and spawnedRef.get(id) == execRefOf.get(id))
+
+  // TSA-07 (principals): only the root principal ever spawns (§1: the UI
+  // has no root and cannot execute anything; the requester is unprivileged).
+  val inv_spawn_root =
+    executed.forall(id =>
+      id.in(spawnedBy.keys())
+      and spawnedBy.get(id) == "root")
+
+  // ------------------------------------------------------------- liveness
+
+  // SPEC §5 L1: under weak fairness on the clock and on the expiry sweep,
+  // every pending record whose deadline is inside the clock horizon
+  // eventually leaves `pending`.  Fairness is an assumption of the property
+  // (unfair behaviors — a stuttering daemon that never sweeps — vacuously
+  // satisfy it); records whose deadline exceeds MAX_NOW cannot be due within
+  // the bounded clock and are excluded from the claim.
+  temporal l1_pending_leaves_pending =
+    (tick.weakFair(Set(now))
+     and (IDS.forall(id => expire(id)).weakFair(Set(records))))
+    implies
+    IDS.forall(id =>
+      always(
+        (id.in(records.keys())
+         and records.get(id) == "pending"
+         and id.in(expiresOf.keys())
+         and expiresOf.get(id) <= MAX_NOW)
+        implies eventually(not(id.in(records.keys()))
+                          or records.get(id) != "pending")))
 }

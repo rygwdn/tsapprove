@@ -54,6 +54,65 @@ jobs:
       - name: Run local single-binary e2e
         run: bash daemon/e2e-single-binary.sh
 
+  verify:
+    name: Quint model, trace replay, and bounded fuzz
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: daemon/go.mod
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26.13.1'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+      - name: Install pinned Dafny distribution with bundled Z3
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "${RUNNER_OS}-${RUNNER_ARCH}" in
+            Linux-X64) archive="dafny-4.11.0-x64-ubuntu-22.04.zip" ;;
+            macOS-X64) archive="dafny-4.11.0-x64-macos-13.zip" ;;
+            macOS-ARM64) archive="dafny-4.11.0-arm64-macos-13.zip" ;;
+            *) echo "Unsupported Dafny runner: ${RUNNER_OS}-${RUNNER_ARCH}" >&2; exit 1 ;;
+          esac
+          curl --fail --location --retry 3 "https://github.com/dafny-lang/dafny/releases/download/v4.11.0/${archive}" --output "$RUNNER_TEMP/dafny.zip"
+          unzip -q "$RUNNER_TEMP/dafny.zip" -d "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/dafny" >> "$GITHUB_PATH"
+      - name: Install pinned goimports
+        run: go install golang.org/x/tools/cmd/goimports@v0.52.0
+      - name: Generate verified kernel for trace replay
+        run: bash daemon/run.sh --build-only
+      - name: Install pinned Quint
+        run: npm install --prefix "$RUNNER_TEMP/quint" @informalsystems/quint@0.35.0
+      - name: Check witnesses and model invariants
+        run: |
+          export PATH="$RUNNER_TEMP/quint/node_modules/.bin:$PATH"
+          quint test spec/tsapprove.qnt
+          quint verify --main=tsapprove --invariants inv_s1 inv_s2 inv_s3 inv_s4 inv_s5 inv_s6 inv_s7 inv_s8 inv_s9 inv_s10 inv_audit_append inv_claim inv_verify inv_audit_decision inv_exec_ref inv_spawn_root --max-steps=8 spec/tsapprove.qnt
+      - name: Regenerate and check mutation suite
+        run: |
+          export PATH="$RUNNER_TEMP/quint/node_modules/.bin:$PATH"
+          python3 spec/regen_mutants.py
+      - name: Trace replay against Apalache model
+        working-directory: daemon
+        env:
+          TSAPPROVE_TRACE: '1'
+          QUINT: ${{ runner.temp }}/quint/node_modules/.bin/quint
+        run: |
+          export PATH="$RUNNER_TEMP/quint/node_modules/.bin:$PATH"
+          go test -run TestTraceValidatesAgainstModel -count=1 -v -timeout=20m ./internal/daemon
+      - name: Bounded protocol fuzzing
+        working-directory: daemon
+        run: go test -run '^$' -fuzz FuzzProtocolLine -fuzztime=30s ./internal/daemon
+
   release-build:
     name: Release build (${{ matrix.goos }}/${{ matrix.goarch }})
     if: startsWith(github.ref, 'refs/tags/v')

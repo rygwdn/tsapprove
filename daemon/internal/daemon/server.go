@@ -616,9 +616,18 @@ func (s *Server) checkPolicyIdentity(identity string) error {
 // decides who may start the ceremony.
 func (s *Server) checkApprover(identity string) error {
 	if len(s.store.CredentialsFor(identity)) > 0 {
+		if s.trace != nil {
+			s.trace.Event("authorize", map[string]any{"identity": identity, "source": "credential"})
+		}
 		return nil
 	}
-	return s.checkPolicyIdentity(identity)
+	if err := s.checkPolicyIdentity(identity); err != nil {
+		return err
+	}
+	if s.trace != nil {
+		s.trace.Event("authorize", map[string]any{"identity": identity, "source": "policy"})
+	}
+	return nil
 }
 
 // policyConfigured reports whether the config carries an explicit principal
@@ -698,6 +707,9 @@ func (s *Server) handleApprove(req Request) Response {
 	cred, err := s.wa.FinishLogin(req.Identity, snap.Challenge, bytes.NewReader([]byte(req.Assertion)))
 	if err != nil {
 		return errResponse("assertion rejected: %v", err)
+	}
+	if s.trace != nil {
+		s.trace.Event("verified", map[string]any{"id": req.ID, "cred": hex.EncodeToString(cred.ID), "identity": req.Identity, "device": req.Device, "challenge": hex.EncodeToString(snap.Challenge)})
 	}
 	_, verdict, err := s.store.Approve(id, req.Identity, req.Device, cred.ID, []byte(req.Assertion))
 	if err != nil {
@@ -975,7 +987,7 @@ func (s *Server) handleBootstrapClaim(req Request) Response {
 		return errResponse("internal error")
 	}
 	if s.trace != nil {
-		s.trace.Event("bootstrap_claim", map[string]any{"expires": bs.expires.Unix()})
+		s.trace.Event("bootstrap_claim", map[string]any{"expires": bs.expires.Unix(), "identity": req.Identity, "device": req.Device, "claim_verified": true})
 	}
 	return Response{OK: true, PublicKey: rawOpts, ExpiresAt: bs.expires.Unix()}
 }
