@@ -7,11 +7,9 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"os/exec"
 	"os/user"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -158,13 +156,7 @@ func (DarwinOps) AddUserToGroup(userToAdd, group string) error {
 }
 
 func (DarwinOps) OwnPath(path string, uid, gid uint32) error {
-	err := filepath.WalkDir(path, func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		return os.Chown(p, int(uid), int(gid))
-	})
-	if err != nil {
+	if err := os.Chown(path, int(uid), int(gid)); err != nil {
 		return fmt.Errorf("chown %s: %w", path, err)
 	}
 	return nil

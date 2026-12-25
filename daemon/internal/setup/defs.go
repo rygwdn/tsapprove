@@ -115,15 +115,9 @@ func applySystem(p Plan, ops Ops, uiUser string, t targets, group, hostID string
 			}
 			res.System = append(res.System, fmt.Sprintf("created user %s (uid %d)", uiUser, uid))
 		}
-		if err := ops.AddUserToGroup(uiUser, group); err != nil {
-			return fmt.Errorf("setup: adding %s to %s: %w", uiUser, group, err)
-		}
 		res.System = append(res.System, fmt.Sprintf("%s is a member of %s", uiUser, group))
-		// The UI state dir must belong to the UI service account (0700).
-		if err := ops.OwnPath(t.uiStateDir, uid, ugid); err != nil {
-			return fmt.Errorf("setup: handing %s to %s: %w", t.uiStateDir, uiUser, err)
-		}
-		res.System = append(res.System, fmt.Sprintf("%s owned by %s", t.uiStateDir, uiUser))
+		// ensureUIAccount established account membership and state ownership
+		// before any login; this privileged phase only registers services.
 		// Only the real system adapters touch /var/log; fake and noop ops
 		// (tests, -dev staging) must not.
 		if goos := ops.GOOS(); goos == "darwin" || goos == "linux" {

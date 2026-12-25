@@ -77,6 +77,13 @@ type Plan struct {
 	// example config.
 	HostStableID string
 
+	// UIUID and UIGID are resolved by Run after provisioning and are passed
+	// only to the login adapter so it can launch the tsnet helper under the
+	// dedicated account. They are not operator inputs.
+	UIUID      uint32
+	UIGID      uint32
+	UIGroupGID uint32
+
 	// ApplySystem performs the Ops-backed system changes (group, user,
 	// service registration). Never set in staging/dev runs.
 	ApplySystem bool
@@ -179,8 +186,8 @@ type Ops interface {
 	CreateUser(name string, home string) (uid, gid uint32, err error)
 	// AddUserToGroup adds the user as a member of the group.
 	AddUserToGroup(user, group string) error
-	// OwnPath chowns a path (recursively) to the uid/gid, used only to hand
-	// the UI state dir to the dedicated UI service account.
+	// OwnPath changes ownership of the named path itself. State contents are
+	// written by the UI account and are never recursively traversed by setup.
 	OwnPath(path string, uid, gid uint32) error
 	// RegisterService registers a generated service definition with the
 	// platform init (launchctl bootstrap system, systemctl enable --now).
@@ -331,13 +338,24 @@ func Run(p Plan, ops Ops, login LoginFunc, boot BootstrapFunc, out io.Writer) (*
 		}
 	}
 
-	// ---- 3. interactive Tailscale registration: FIRST, before any config
-	// write (its result supplies the FQDN, stable ID and first-approver
-	// identity in short-name mode) and before any system apply — the login
-	// runs as root and writes tsnet state files into the UI state dir, so it
-	// must happen while the dir is still root-owned; --apply provisioning
-	// hands everything over afterwards (a root-run login after the chown
-	// would leave root-owned state files inside the UI user's 0700 dir).
+	// ---- 3. provision the UI account before any login. This is the only
+	// account that may access the tsnet state tree; the root setup process
+	// owns parent directories and service registration only.
+	if p.ApplySystem && uiUser != "" {
+		uid, ugid, created, err := ensureUIAccount(ops, uiUser, group, t.uiStateDir)
+		if err != nil {
+			return nil, err
+		}
+		p.UIUID, p.UIGID, p.UIGroupGID = uid, ugid, gid
+		verb := "exists"
+		if created {
+			verb = "created"
+		}
+		res.System = append(res.System, fmt.Sprintf("%s user %s (uid %d) and handed state directory to it before login", verb, uiUser, uid))
+	}
+
+	// ---- 4. interactive Tailscale registration: config inputs come from
+	// this run, while the login adapter receives the dedicated account IDs.
 	loginRan := false
 	var loginRes LoginResult
 	if p.DoLogin || p.FQDN == "" {
@@ -347,22 +365,6 @@ func Run(p Plan, ops Ops, login LoginFunc, boot BootstrapFunc, out io.Writer) (*
 		fmt.Fprintln(out, "tailscale: starting interactive registration (sign-in link is printed once, below)")
 		var loginErr error
 		loginRes, loginErr = login(p, t.uiStateDir)
-		// Post-login safety chown: the login ran as root and may have
-		// written root-owned state files; if the UI account already exists
-		// (a previous --apply), hand them over even when this run is
-		// login-only — and even when the login failed mid-way. Without
-		// --apply the fresh-install case is still covered: the dir stays
-		// root-owned until the later --apply creates the account and chowns.
-		if uiUser != "" {
-			if uid, ugid, ok, lerr := ops.LookupUser(uiUser); lerr != nil {
-				return nil, fmt.Errorf("setup: looking up %s after login: %w", uiUser, lerr)
-			} else if ok {
-				if err := ops.OwnPath(t.uiStateDir, uid, ugid); err != nil {
-					return nil, fmt.Errorf("setup: re-handing %s to %s after login: %w", t.uiStateDir, uiUser, err)
-				}
-				res.System = append(res.System, t.uiStateDir+" re-owned by "+uiUser+" (after the root-run login)")
-			}
-		}
 		if loginErr != nil {
 			return nil, loginErr
 		}
@@ -660,6 +662,27 @@ func identitiesFromConfig(path string) ([]string, bool) {
 
 // Login is the interactive Tailscale registration seam handled by Run's
 // login parameter; no package var is used.
+
+func ensureUIAccount(ops Ops, name, group, stateDir string) (uint32, uint32, bool, error) {
+	uid, gid, ok, err := ops.LookupUser(name)
+	if err != nil {
+		return 0, 0, false, fmt.Errorf("setup: lookup UI user %s: %w", name, err)
+	}
+	created := !ok
+	if !ok {
+		uid, gid, err = ops.CreateUser(name, filepath.Dir(stateDir))
+		if err != nil {
+			return 0, 0, false, fmt.Errorf("setup: create UI user %s: %w", name, err)
+		}
+	}
+	if err := ops.AddUserToGroup(name, group); err != nil {
+		return 0, 0, false, fmt.Errorf("setup: adding UI user %s to %s: %w", name, group, err)
+	}
+	if err := ops.OwnPath(stateDir, uid, gid); err != nil {
+		return 0, 0, false, fmt.Errorf("setup: handing %s to %s: %w", stateDir, name, err)
+	}
+	return uid, gid, created, nil
+}
 
 func resolveGID(p Plan, ops Ops, group string) (uint32, error) {
 	if p.GroupGID != 0 {
