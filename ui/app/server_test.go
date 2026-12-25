@@ -656,7 +656,7 @@ func TestAllowedPeerSeesPage(t *testing.T) {
 	s, ts := newTestUI(t, func(s *stubDaemon, _ *Config) {
 		s.setPending([]protocol.PendingInfo{{
 			ID: id, Statement: b64("stmt"), Challenge: "aa55",
-			Rendered: "host: 0011223344556677\napproval: " + id + "\nrequester-uid: 4294967295\nissued-at: 1700000000\nexpires-at: 1700000300\ncwd: /tmp/work dir\nargv: /bin/echo\nargv: hello world\nargv: x'y\nenv: SECRET=<hostile & value>\nreason: review this\n",
+			Rendered:  "host: 0011223344556677\napproval: " + id + "\nrequester-uid: 4294967295\nissued-at: 1700000000\nexpires-at: 1700000300\ncwd: /tmp/work dir\nargv: /bin/echo\nargv: hello world\nargv: x'y\nenv: SECRET=<hostile & value>\nreason: review this\n",
 			IssuedAt:  time.Now().Add(-2 * time.Minute).Unix(),
 			ExpiresAt: time.Now().Add(5 * time.Minute).Unix(), RequesterUID: ^uint32(0),
 			Argv: []string{"/bin/echo", "hello world", "x'y"}, Cwd: "/tmp/work dir",
@@ -961,7 +961,7 @@ func TestPushSubscribeStoresDevice(t *testing.T) {
 	if resp.StatusCode != http.StatusOK || keyResp.Key == "" {
 		t.Fatalf("GET /push/key = %d key=%q", resp.StatusCode, keyResp.Key)
 	}
-	sub := `{"endpoint":"https://push.example/abc","keys":{"auth":"YXV0aA","p256dh":"cDI1NmRo"}}`
+	sub := `{"endpoint":"https://push.example/abc","keys":{"auth":"AAAAAAAAAAAAAAAAAAAAAA","p256dh":"BNuGlWTsc2FJ12MsX6UyCdd0hV0U5FS6nfIuv3u-J6VJwiNu_pDCS5gGjGL4QYtccpnbbKpxmHE533llm6qmJkw"}}`
 	resp, err = http.Post(ts.URL+"/push/subscribe", "application/json", strings.NewReader(sub))
 	if err != nil {
 		t.Fatal(err)
