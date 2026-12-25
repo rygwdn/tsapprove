@@ -94,6 +94,23 @@ jobs:
         run: bash daemon/run.sh --build-only
       - name: Install pinned Quint
         run: npm install --prefix "$RUNNER_TEMP/quint" @informalsystems/quint@0.35.0
+      # Quint fetches its Rust evaluator from api.github.com on first use;
+      # unauthenticated requests from shared runner IPs hit rate limits
+      # intermittently ([QNT516] Release v0.8.0 not found). Prefetch it
+      # ourselves, authenticated with the job token, with retries.
+      - name: Prefetch Quint Rust evaluator
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir="$HOME/.quint/rust-evaluator-v0.8.0"
+          mkdir -p "$dir"
+          curl --fail --location --retry 5 --retry-all-errors --retry-delay 5 \
+            -H "Authorization: Bearer ${{ github.token }}" \
+            -H "Accept: application/octet-stream" \
+            "https://api.github.com/repos/quint-co/quint/releases/assets/780422322" \
+            --output "$RUNNER_TEMP/evaluator.tar.gz"
+          tar -xzf "$RUNNER_TEMP/evaluator.tar.gz" -C "$dir"
+          chmod +x "$dir/quint_evaluator"
       - name: Check witnesses and model invariants
         run: |
           export PATH="$RUNNER_TEMP/quint/node_modules/.bin:$PATH"
