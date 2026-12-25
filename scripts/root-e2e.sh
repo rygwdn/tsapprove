@@ -85,7 +85,8 @@ if [ ! -d "$DAEMON/internal/coregen" ]; then
       "https://github.com/dafny-lang/dafny/releases/download/v4.11.0/dafny-4.11.0-x64-ubuntu-22.04.zip" \
       --output "$WORK/dafny.zip" || fail "download dafny"
     unzip -q "$WORK/dafny.zip" -d /opt/dafny || fail "unzip dafny"
-    ln -sf /opt/dafny/dafny /usr/local/bin/dafny
+    # The zip carries a top-level dafny/ directory; the binary is inside it.
+    ln -sf /opt/dafny/dafny/dafny /usr/local/bin/dafny
   fi
   if ! command -v dotnet >/dev/null; then
     note "installing .NET 8 (channel 8.0, as setup-dotnet 8.0.x in other jobs)"
