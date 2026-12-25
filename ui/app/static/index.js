@@ -51,7 +51,7 @@
       }
       const resp = await fetch("/push/subscribe", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", "X-Tsapprove-Request": "1" },
         body: JSON.stringify(sub.toJSON()),
       });
       if (!resp.ok) throw new Error("the server refused the subscription (" + resp.status + ")");

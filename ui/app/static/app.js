@@ -21,7 +21,7 @@ async function approve() {
   if (!id || !approveBtn) return;
   approveBtn.disabled = true;
   try {
-    const resp = await fetch("/a/" + encodeURIComponent(id) + "/begin", { method: "POST" });
+    const resp = await fetch("/a/" + encodeURIComponent(id) + "/begin", { method: "POST", headers: { "X-Tsapprove-Request": "1" } });
     if (!resp.ok) {
       setStatus("The daemon refused to start the ceremony (" + resp.status + ").", "err");
       approveBtn.disabled = false;
@@ -37,7 +37,7 @@ async function approve() {
     }
     const post = await fetch("/a/" + encodeURIComponent(id) + "/assert", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", "X-Tsapprove-Request": "1" },
       body: JSON.stringify(assertion.toJSON()),
     });
     const body = await post.json().catch(() => null);

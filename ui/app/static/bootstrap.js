@@ -34,7 +34,7 @@ async function run() {
     //    connection's identity and device.
     const claim = await fetch("/bootstrap/claim", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", "X-Tsapprove-Request": "1" },
       body: JSON.stringify({ key }),
     });
     const claimBody = await claim.json().catch(() => null);
@@ -53,7 +53,7 @@ async function run() {
     // 4. Hand the attestation to the daemon for verification and registration.
     const finish = await fetch("/bootstrap/finish", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", "X-Tsapprove-Request": "1" },
       body: JSON.stringify({ key, credential: attestation.toJSON() }),
     });
     const finishBody = await finish.json().catch(() => null);

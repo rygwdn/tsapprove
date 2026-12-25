@@ -53,11 +53,8 @@ func TestBootstrapClaimForwardsPair(t *testing.T) {
 	s, ts := newTestUI(t, nil)
 
 	key := "k9Dx-real-key-bytes"
-	resp, err := http.Post(ts.URL+"/bootstrap/claim", "application/json",
+	resp := csrfPost(t, ts.URL+"/bootstrap/claim", "application/json",
 		strings.NewReader(`{"key":"`+key+`"}`))
-	if err != nil {
-		t.Fatal(err)
-	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("POST /bootstrap/claim = %d", resp.StatusCode)
@@ -108,11 +105,8 @@ func TestBootstrapFinishForwardsAttestation(t *testing.T) {
 	s, ts := newTestUI(t, nil)
 
 	att := `{"id":"AAE","rawId":"AAE","response":{"clientDataJSON":"Y2Rq","attestationObject":"YXR0T2Jq"},"type":"public-key"}`
-	resp, err := http.Post(ts.URL+"/bootstrap/finish", "application/json",
+	resp := csrfPost(t, ts.URL+"/bootstrap/finish", "application/json",
 		strings.NewReader(`{"key":"k9","credential":`+att+`}`))
-	if err != nil {
-		t.Fatal(err)
-	}
 	defer resp.Body.Close()
 	body := readAll2(t, resp)
 	if resp.StatusCode != http.StatusOK {
@@ -152,11 +146,8 @@ func TestBootstrapDaemonRefusalIsSurfaced(t *testing.T) {
 	s.claimErr = "bootstrap window expired"
 	s.mu.Unlock()
 
-	resp, err := http.Post(ts.URL+"/bootstrap/claim", "application/json",
+	resp := csrfPost(t, ts.URL+"/bootstrap/claim", "application/json",
 		strings.NewReader(`{"key":"expired"}`))
-	if err != nil {
-		t.Fatal(err)
-	}
 	defer resp.Body.Close()
 	body := readAll2(t, resp)
 	if resp.StatusCode != http.StatusOK {
@@ -207,10 +198,7 @@ func TestBootstrapUnadmittedIsForbidden(t *testing.T) {
 				t.Fatal(err)
 			}
 			page.Body.Close()
-			claim, err := http.Post(ts.URL+"/bootstrap/claim", "application/json", strings.NewReader(`{"key":"k"}`))
-			if err != nil {
-				t.Fatal(err)
-			}
+			claim := csrfPost(t, ts.URL+"/bootstrap/claim", "application/json", strings.NewReader(`{"key":"k"}`))
 			claim.Body.Close()
 
 			if tc.name == "unknown peer" {
@@ -243,10 +231,7 @@ func TestBootstrapUnadmittedIsForbidden(t *testing.T) {
 func TestBootstrapBodyTooLarge(t *testing.T) {
 	_, ts := newTestUI(t, nil)
 	big := bytes.Repeat([]byte("a"), 9000) // MaxBodyBytes is 8192 in testConfig
-	resp, err := http.Post(ts.URL+"/bootstrap/claim", "application/json", bytes.NewReader(big))
-	if err != nil {
-		t.Fatal(err)
-	}
+	resp := csrfPost(t, ts.URL+"/bootstrap/claim", "application/json", bytes.NewReader(big))
 	io.Copy(io.Discard, resp.Body)
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusRequestEntityTooLarge {
@@ -263,11 +248,8 @@ func TestBootstrapClaimRefusalIsActionable(t *testing.T) {
 	s.claimErr = "bootstrap window expired"
 	s.mu.Unlock()
 
-	resp, err := http.Post(ts.URL+"/bootstrap/claim", "application/json",
+	resp := csrfPost(t, ts.URL+"/bootstrap/claim", "application/json",
 		strings.NewReader(`{"key":"k9"}`))
-	if err != nil {
-		t.Fatal(err)
-	}
 	defer resp.Body.Close()
 	body := readAll2(t, resp)
 	var out map[string]string

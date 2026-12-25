@@ -389,10 +389,7 @@ func TestOversizeRequestRejected(t *testing.T) {
 		s.setPending([]protocol.PendingInfo{{ID: id, Rendered: "x", Status: "pending"}})
 	})
 	big := strings.Repeat("A", 64*1024) // > MaxBodyBytes (8 KiB in tests)
-	resp, err := http.Post(ts.URL+"/a/"+id+"/assert", "application/json", strings.NewReader(big))
-	if err != nil {
-		t.Fatal(err)
-	}
+	resp := csrfPost(t, ts.URL+"/a/"+id+"/assert", "application/json", strings.NewReader(big))
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusRequestEntityTooLarge {
 		t.Fatalf("oversize assert = %d, want 413", resp.StatusCode)
@@ -403,10 +400,7 @@ func TestOversizeRequestRejected(t *testing.T) {
 		}
 	}
 	// And the same for deny.
-	resp, err = http.Post(ts.URL+"/a/"+id+"/deny", "application/json", strings.NewReader(big))
-	if err != nil {
-		t.Fatal(err)
-	}
+	resp = csrfPost(t, ts.URL+"/a/"+id+"/deny", "application/json", strings.NewReader(big))
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusRequestEntityTooLarge {
 		t.Fatalf("oversize deny = %d, want 413", resp.StatusCode)
@@ -420,10 +414,14 @@ func TestDenyFlow(t *testing.T) {
 	s, ts := newTestUI(t, func(s *stubDaemon, _ *Config) {
 		s.setPending([]protocol.PendingInfo{{ID: id, Rendered: "x", Status: "pending"}})
 	})
-	resp, err := http.Post(ts.URL+"/a/"+id+"/deny", "application/x-www-form-urlencoded", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	// The no-JS deny form: a browser form POST carries Origin and
+	// Sec-Fetch-Site: same-origin but no custom header (TSA-15's form path).
+	denyResp := postWith(t, ts.URL+"/a/"+id+"/deny", "", map[string]string{
+		"Content-Type":   "application/x-www-form-urlencoded",
+		"Origin":         "https://approve.example.ts.net",
+		"Sec-Fetch-Site": "same-origin",
+	})
+	resp := denyResp
 	body := readAll2(t, resp)
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
@@ -462,10 +460,7 @@ func TestBeginAndAssertProxyVerbatim(t *testing.T) {
 		s.setPending([]protocol.PendingInfo{{ID: id, Rendered: "x", Status: "pending"}})
 	})
 
-	beginResp, err := http.Post(ts.URL+"/a/"+id+"/begin", "application/json", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	beginResp := csrfPost(t, ts.URL+"/a/"+id+"/begin", "application/json", nil)
 	opts := readAll2(t, beginResp)
 	beginResp.Body.Close()
 	if beginResp.StatusCode != http.StatusOK {
@@ -496,10 +491,7 @@ func TestBeginAndAssertProxyVerbatim(t *testing.T) {
 	}
 
 	assertion := `{"id":"cred-1","type":"public-key","response":{"clientDataJSON":"e30","authenticatorData":"AA","signature":"c2ln","userHandle":null}}`
-	assertResp, err := http.Post(ts.URL+"/a/"+id+"/assert", "application/json", strings.NewReader(assertion))
-	if err != nil {
-		t.Fatal(err)
-	}
+	assertResp := csrfPost(t, ts.URL+"/a/"+id+"/assert", "application/json", strings.NewReader(assertion))
 	assertBody := readAll2(t, assertResp)
 	assertResp.Body.Close()
 	if assertResp.StatusCode != http.StatusOK {
@@ -656,7 +648,7 @@ func TestAllowedPeerSeesPage(t *testing.T) {
 	s, ts := newTestUI(t, func(s *stubDaemon, _ *Config) {
 		s.setPending([]protocol.PendingInfo{{
 			ID: id, Statement: b64("stmt"), Challenge: "aa55",
-			Rendered: "host: 0011223344556677\napproval: " + id + "\nrequester-uid: 4294967295\nissued-at: 1700000000\nexpires-at: 1700000300\ncwd: /tmp/work dir\nargv: /bin/echo\nargv: hello world\nargv: x'y\nenv: SECRET=<hostile & value>\nreason: review this\n",
+			Rendered:  "host: 0011223344556677\napproval: " + id + "\nrequester-uid: 4294967295\nissued-at: 1700000000\nexpires-at: 1700000300\ncwd: /tmp/work dir\nargv: /bin/echo\nargv: hello world\nargv: x'y\nenv: SECRET=<hostile & value>\nreason: review this\n",
 			IssuedAt:  time.Now().Add(-2 * time.Minute).Unix(),
 			ExpiresAt: time.Now().Add(5 * time.Minute).Unix(), RequesterUID: ^uint32(0),
 			Argv: []string{"/bin/echo", "hello world", "x'y"}, Cwd: "/tmp/work dir",
@@ -962,19 +954,13 @@ func TestPushSubscribeStoresDevice(t *testing.T) {
 		t.Fatalf("GET /push/key = %d key=%q", resp.StatusCode, keyResp.Key)
 	}
 	sub := `{"endpoint":"https://push.example/abc","keys":{"auth":"YXV0aA","p256dh":"cDI1NmRo"}}`
-	resp, err = http.Post(ts.URL+"/push/subscribe", "application/json", strings.NewReader(sub))
-	if err != nil {
-		t.Fatal(err)
-	}
+	resp = csrfPost(t, ts.URL+"/push/subscribe", "application/json", strings.NewReader(sub))
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("POST /push/subscribe = %d", resp.StatusCode)
 	}
 	bad := `{"endpoint":"http://insecure.example/abc","keys":{"auth":"a","p256dh":"b"}}`
-	resp, err = http.Post(ts.URL+"/push/subscribe", "application/json", strings.NewReader(bad))
-	if err != nil {
-		t.Fatal(err)
-	}
+	resp = csrfPost(t, ts.URL+"/push/subscribe", "application/json", strings.NewReader(bad))
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusBadRequest {
 		t.Errorf("insecure endpoint accepted: %d", resp.StatusCode)
