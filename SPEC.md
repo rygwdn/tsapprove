@@ -625,6 +625,7 @@ flag parsing so the command argv reaches the executor verbatim:
 | `tsapprove sudo [--reason <text>] [-r] -- <argv...>` | **non-root only** (refused with uid 0) | uses `submit_stream` on one authenticated socket connection, writes live command output to the matching stream without status chatter, and returns the command's exit status. stdin and TTY are not forwarded; `result --wait` remains the independent captured-output interface. |
 | `tsapprove ui (tsapprove-ui flags)` | **non-root only** (refused with uid 0) | the tailnet approval page (same wiring as the deprecated `tsapprove-ui`); `--setup` runs the SSH-interactive node registration first |
 | `tsapprove submit / result / pending / ping / audit / bootstrap / config` | client verbs | the old `tsapproved` client verbs unchanged (now also with the short aliases: `-s` socket, `-r` reason, `-i` id, `-w` wait, `-d` cwd, `-c` config); `pending` and the approve verbs stay approver-gated at the socket (§6 table above) |
+| `tsapprove version [-buildinfo]` (also `tsapprove ui -buildinfo`, `tsapprove-ui -buildinfo`) | any (read-only) | release provenance: version/commit one-liner, or the full parseable block (commit, dirty, date, build host, Go version, GOOS/GOARCH, binary SHA-256) — see "Release provenance" below |
 
 The daemon never executes anything on its own authority; `sudo` is the
 submission interface and cannot write files as root — it only talks to the
@@ -635,6 +636,68 @@ The deprecated binaries `tsapproved` (daemon + client verbs) and
 `internal/cli` / `ui/app` code so existing service definitions keep working;
 they will be removed once the installed service definitions point at the
 single binary.
+
+### Release provenance (TSA-17)
+
+Every release binary carries provenance stamped at link time (`-ldflags -X`
+into `tsapprove/internal/buildinfo`, shared by both Go modules) and reports it
+through one user-facing surface:
+
+| Command | Output |
+| --- | --- |
+| `tsapprove version` / `tsapproved version` | one line: program, version, commit |
+| `tsapprove version -buildinfo` (also `-buildinfo`/`--buildinfo` at top level, `--version`) | the full block below |
+| `tsapprove ui -buildinfo` / `tsapprove-ui -buildinfo` | the same block for the UI binary (`-version` for the one-liner) |
+
+The `-buildinfo` block is one `key: value` line per field, in this order —
+machine-parseable (duplicate or malformed lines are an error to the parser in
+`internal/buildinfo`):
+
+| Field | Meaning |
+| --- | --- |
+| `version` | release tag / version the binary was built as (`dev` when unstamped) |
+| `commit` | full 40-hex git commit (`unknown` when unstamped) |
+| `dirty` | `true`/`false` — whether the tree differed from `commit` at build time (`unknown` when unstamped) |
+| `date` | build date, UTC RFC 3339 (`SOURCE_DATE_EPOCH` when set, else the commit time) |
+| `build_host` | hostname of the builder |
+| `go_version`, `goos`, `goarch` | toolchain and target of the build |
+| `sha256` | SHA-256 of the running executable file itself, computed at query time |
+
+**Verifying a release.** Download the archive and `SHA256SUMS`, then:
+
+1. `sha256sum -c SHA256SUMS` (or `shasum -a 256 -c`) *before* extracting —
+   this covers each archive; after `tar -xzf`, the archive-prefixed binary
+   lines in the same file verify against the extracted executables.
+2. Run `<archive-dir>/tsapprove version -buildinfo` (and likewise for
+   `tsapprove-ui`): `commit` must equal the tagged commit
+   (`git rev-parse <tag>^{commit}`), `version` must equal the tag, `dirty`
+   must be `false`, and the `sha256` field must equal the checksum of the
+   file on disk (recompute it — the field is self-reported, the file is
+   ground truth).
+
+**CI stamping.** The `release-build` job stamps the same fields from the tag
+build itself: `version` = tag name, `commit` = `GITHUB_SHA`, `dirty` from
+`git status --porcelain`, `date` from the commit timestamp, `build_host` =
+the runner hostname, all with `-trimpath`. It also emits per-binary checksum
+lines (`<archive>.bin.sums`, archive-prefixed paths) beside the per-archive
+`.sha256` files; `publish-release` extracts every archive, verifies both
+sets, and publishes a single `SHA256SUMS` covering archives *and* binaries.
+The publishing action is pinned to an immutable commit SHA
+(`softprops/action-gh-release@3bb12739…`, the v2.6.2 commit at pin time), not
+a moving tag. `scripts/build-release.sh` reproduces the CI layout locally
+(same archive naming, `-trimpath`, `-X` stamps, per-archive and per-binary
+checksum files; `SOURCE_DATE_EPOCH` honoured), and
+`scripts/verify-integration.sh` exercises the whole local path.
+
+**Limits, stated plainly.** Provenance here is *self-asserted by the
+builder*: checksums and `-buildinfo` prove the file you have is the file the
+builder produced and committed to — they do not prove who the builder was.
+Tags are not yet signed and there are no attestations yet, so the commit
+binding is only as trustworthy as the channel that delivered `SHA256SUMS`.
+Planned hardening, in order: signed tags (and signature verification in the
+release docs), SLSA-style provenance attestations for the release workflow
+(actions/attest-build-provenance or goreleaser), and a reproducible-build CI
+check that rebuilds a tag on a second runner and diffs the checksums.
 
 ---
 

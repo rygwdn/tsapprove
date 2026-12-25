@@ -169,18 +169,37 @@ jobs:
           version="${GITHUB_REF_NAME}"
           archive="tsapprove_${version}_${GOOS}_${GOARCH}"
           mkdir -p "dist/${archive}"
+          # Release provenance (TSA-17): stamp tsapprove/internal/buildinfo so
+          # `version -buildinfo` on a published binary names the exact commit
+          # the tag points at. Mirrors scripts/build-release.sh — keep the
+          # stamp fields and checksum layout in step with it.
+          commit="${GITHUB_SHA}"
+          if [ -n "$(git status --porcelain)" ]; then dirty=true; else dirty=false; fi
+          build_date="$(date -u -d "@$(git show -s --format=%ct "${commit}")" +%Y-%m-%dT%H:%M:%SZ)"
+          build_host="$(hostname)"
+          ldflags="-X tsapprove/internal/buildinfo.Version=${version} -X tsapprove/internal/buildinfo.Commit=${commit} -X tsapprove/internal/buildinfo.Dirty=${dirty} -X tsapprove/internal/buildinfo.Date=${build_date} -X tsapprove/internal/buildinfo.BuildHost=${build_host}"
           for binary in tsapprove tsapproved; do
-            (cd daemon && go build -trimpath -ldflags="-X main.version=${version}" -o "../dist/${archive}/${binary}" "./cmd/${binary}")
+            (cd daemon && go build -trimpath -ldflags="${ldflags}" -o "../dist/${archive}/${binary}" "./cmd/${binary}")
           done
-          (cd ui && go build -trimpath -ldflags="-X main.version=${version}" -o "../dist/${archive}/tsapprove-ui" ./cmd/tsapprove-ui)
+          (cd ui && go build -trimpath -ldflags="${ldflags}" -o "../dist/${archive}/tsapprove-ui" ./cmd/tsapprove-ui)
           cp THIRD_PARTY_NOTICES.md "dist/${archive}/"
           cp -R THIRD_PARTY_LICENSES "dist/${archive}/"
           tar -C dist -czf "dist/${archive}.tar.gz" "${archive}"
           (cd dist && sha256sum "${archive}.tar.gz" > "${archive}.tar.gz.sha256")
+          # Per-binary checksums (paths prefixed with the archive dir so they
+          # verify after extraction) — publish-release folds these into
+          # SHA256SUMS alongside the archive lines.
+          : > "dist/${archive}.bin.sums"
+          for binary in tsapprove tsapproved tsapprove-ui; do
+            (cd "dist/${archive}" && sha256sum "${binary}") | \
+              awk -v a="${archive}" -v b="${binary}" '{print $1"  "a"/"b}' >> "dist/${archive}.bin.sums"
+          done
       - uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.goos }}-${{ matrix.goarch }}
-          path: dist/*.tar.gz*
+          path: |
+            dist/*.tar.gz*
+            dist/*.bin.sums
           if-no-files-found: error
           retention-days: 7
 
@@ -201,9 +220,18 @@ jobs:
         run: |
           set -euo pipefail
           cd dist
-          sha256sum -c ./*.sha256
-          cat ./*.sha256 > SHA256SUMS
-      - uses: softprops/action-gh-release@v2
+          sha256sum -c ./*.tar.gz.sha256
+          # Binaries are covered too: extract every archive, verify the
+          # per-binary lines (archive-prefixed paths) against the extracted
+          # files, then publish one SHA256SUMS holding archive + binary
+          # checksums (binary lines verify after `tar -xzf` in this dir).
+          for archive in ./*.tar.gz; do tar -xzf "${archive}"; done
+          sha256sum -c ./*.bin.sums
+          cat ./*.tar.gz.sha256 > SHA256SUMS
+          cat ./*.bin.sums >> SHA256SUMS
+      # Pinned to the immutable commit behind the v2.6.2 / v2 tag (TSA-17) so
+      # a moved tag cannot silently change what publishes a release.
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65
         with:
           generate_release_notes: true
           files: |

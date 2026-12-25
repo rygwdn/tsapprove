@@ -6,6 +6,7 @@
 //	tsapprove sudo    --reason <text> -- <argv...>           non-root: submit + wait
 //	tsapprove ui      (tsapprove-ui flags)                   unprivileged: tailnet renderer
 //	tsapprove submit|result|pending|ping|audit|bootstrap|config   the client verbs
+//	tsapprove version [-buildinfo]                                release provenance
 //
 // Long options are spelled --kebab-case; the common ones carry a single-dash
 // one-letter short alias (-c --config, -s --socket, -r --reason, -i --id,
@@ -70,6 +71,12 @@ func run(args []string) int {
 		exit = cli.Run(st, append([]string{"run"}, args[1:]...))
 	case "submit", "result", "pending", "ping", "audit", "bootstrap", "config":
 		exit = cli.Run(st, args)
+	case "version":
+		exit = exitOf(st, cli.Version(st, args[1:]))
+	case "-version", "--version":
+		exit = exitOf(st, cli.Version(st, args[1:]))
+	case "-buildinfo", "--buildinfo":
+		exit = exitOf(st, cli.Version(st, append([]string{"-buildinfo"}, args[1:]...)))
 	case "help", "-h", "-help", "--help":
 		usage()
 	default:
@@ -107,7 +114,7 @@ func exitOf(st cli.Streams, err error) int {
 }
 
 func usage() {
-	fmt.Fprint(os.Stderr, `usage: tsapprove <daemon|setup|sudo|ui|submit|result|pending|ping|audit|bootstrap|config> [flags]
+	fmt.Fprint(os.Stderr, `usage: tsapprove <daemon|setup|sudo|ui|submit|result|pending|ping|audit|bootstrap|config|version> [flags]
 
 Long options are --kebab-case and common ones have short aliases:
   -c --config, -s --socket, -r --reason, -i --id, -w --wait, -d --cwd.
@@ -125,5 +132,6 @@ accepted, so existing scripts and service definitions keep working.
   audit verify --config <file>
   bootstrap enroll --config <file>                open the one-time first-approver window
   config check --config <file>                    validate a config file and exit
+  version [-buildinfo]                            print version; -buildinfo adds commit/dirty/date/host/Go/GOOS/GOARCH/binary SHA-256
 `)
 }

@@ -70,6 +70,8 @@ func Run(st Streams, args []string) int {
 		err = BootstrapEnroll(st, args[1:])
 	case "config":
 		err = ConfigCheck(st, args[1:])
+	case "version":
+		err = Version(st, args[1:])
 	default:
 		fmt.Fprint(st.Err, legacyUsage(st.Prog))
 		return 2
@@ -82,7 +84,7 @@ func Run(st Streams, args []string) int {
 }
 
 func legacyUsage(prog string) string {
-	return fmt.Sprintf(`usage: %s <run|submit|result|pending|ping|audit|bootstrap|config> [flags]
+	return fmt.Sprintf(`usage: %s <run|submit|result|pending|ping|audit|bootstrap|config|version> [flags]
   run      -config <file>                    run the daemon
   submit   -socket <path> -cwd <dir> -reason <text> -- <argv...>
   result   -socket <path> -id <hex> [-wait 30s]
@@ -91,6 +93,7 @@ func legacyUsage(prog string) string {
   audit verify -config <file> [-logfile <file> | <logfile>] [--offline | --live]
   bootstrap enroll -config <file>            open the one-time first-approver window
   config check -config <file>               validate a config file and exit
+  version [-buildinfo]                       print version (and full build provenance with -buildinfo)
 `, prog)
 }
 

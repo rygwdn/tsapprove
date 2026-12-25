@@ -41,6 +41,8 @@ import (
 	"time"
 
 	"tailscale.com/tsnet"
+
+	"tsapprove/internal/buildinfo"
 )
 
 // Serve parses args (the flags the staged service definition passes) and
@@ -61,8 +63,19 @@ func Serve(args []string) error {
 	tags := fs.String("policy-tags", "", "comma-separated tags admitted by policy")
 	devices := fs.String("policy-devices", "", "comma-separated node stable IDs admitted by policy")
 	setup := fs.Bool("setup", false, "first-time SSH-interactive setup: register this node on the tailnet (sign-in link on the operator's phone), verify the FQDN, then serve and print the bootstrap handoff")
+	buildinfoFlag := fs.Bool("buildinfo", false, "print full build provenance (version, commit, dirty, date, build host, Go version, GOOS/GOARCH, binary SHA-256) and exit")
+	versionFlag := fs.Bool("version", false, "print the version and build commit and exit")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if *buildinfoFlag {
+		fmt.Fprint(os.Stdout, buildinfo.Current().Format())
+		return nil
+	}
+	if *versionFlag {
+		info := buildinfo.Current()
+		fmt.Fprintf(os.Stdout, "tsapprove-ui %s (commit %s)\n", info.Version, info.Commit)
+		return nil
 	}
 
 	cfg := Config{
