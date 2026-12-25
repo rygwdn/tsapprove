@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 	"sync"
 	"time"
+
+	"github.com/go-webauthn/webauthn/webauthn"
 )
 
 // AuditEntry is one hash-chained NDJSON record (SPEC.md §8).  All fields are
@@ -38,18 +40,28 @@ type AuditEntry struct {
 	// independently verified tailnet identity.  The passkey assertion, not
 	// this string, is the authority; the field keeps the audit honest.
 	IdentitySource string  `json:"identity_source,omitempty"`
-	CredID        *string  `json:"cred_id"`
-	Decision      string   `json:"decision"`
-	RejectReason  string   `json:"reject_reason"`
-	ExitCode      *int     `json:"exit_code"`
-	PrevHash      string   `json:"prev_hash"`
-	Hash          string   `json:"hash"`
+	CredID         *string `json:"cred_id"`
+	Decision       string  `json:"decision"`
+	RejectReason   string  `json:"reject_reason"`
+	ExitCode       *int    `json:"exit_code"`
+	PrevHash       string  `json:"prev_hash"`
+	Hash           string  `json:"hash"`
 
 	// Evidence kept so `audit verify` can re-derive the challenge from the
 	// statement and re-verify the stored assertion offline (SPEC.md §3, §8).
 	Statement *string `json:"statement"` // base64 statement bytes
 	Challenge *string `json:"challenge"` // hex SHA-256 challenge
 	Assertion *string `json:"assertion"` // raw WebAuthn assertion JSON
+
+	// CredKey is the enrolled credential's public record (ID + public key,
+	// never any secret) as evidence on enroll and executed-approval
+	// entries (TSA-10).  It lets `audit verify` re-verify a historical
+	// assertion after the credential has been revoked and removed from
+	// the live registry, and lets it check the entry's cred_id /
+	// identity / device claims against the credential that signed.
+	// Pointer with omitempty so entries written before TSA-10 re-encode
+	// byte-identically.
+	CredKey *webauthn.Credential `json:"cred_key,omitempty"`
 
 	// TSA-11 clone-counter evidence.  SignCount is the counter the assertion's
 	// authenticator data presented, PrevSignCount the counter stored before it,
@@ -64,6 +76,40 @@ type AuditEntry struct {
 	PrevSignCount    *uint32 `json:"prev_sign_count,omitempty"`
 	SignCountChanged *bool   `json:"sign_count_changed,omitempty"`
 	CloneWarning     *bool   `json:"clone_warning,omitempty"`
+
+	// TSA-10 execution evidence.  ArgvDigest and CwdDigest bind the entry's
+	// argv and cwd to their SHA-256 digests — an independent integrity check
+	// that works even on entries that carry no statement bytes.  On `execute`
+	// entries OutputTruncated/TimedOut/DurationMS record the execution
+	// outcome: whether the capped output buffers dropped bytes, whether the
+	// command was killed at the timeout, and the wall-clock time the command
+	// ran.  All are omitted on entries written before TSA-10, which therefore
+	// re-encode byte-identically and keep verifying.
+	ArgvDigest      string `json:"argv_digest,omitempty"`
+	CwdDigest       string `json:"cwd_digest,omitempty"`
+	OutputTruncated *bool  `json:"output_truncated,omitempty"`
+	TimedOut        *bool  `json:"timed_out,omitempty"`
+	DurationMS      *int64 `json:"duration_ms,omitempty"`
+}
+
+// argvDigest binds a recorded argv: SHA-256 over the arguments joined with
+// NUL.  The runner rejects argv elements containing NUL (exec.go), so the
+// join is injective and the digest pins the exact arguments.
+func argvDigest(argv []string) string {
+	h := sha256.New()
+	for i, a := range argv {
+		if i > 0 {
+			h.Write([]byte{0})
+		}
+		h.Write([]byte(a))
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// digestHex is SHA-256 over raw bytes, hex encoded: the cwd digest shape.
+func digestHex(b []byte) string {
+	h := sha256.Sum256(b)
+	return hex.EncodeToString(h[:])
 }
 
 // canonical returns the bytes hashed for this entry: the entry with Hash
@@ -143,7 +189,7 @@ func OpenAuditorQuota(path string, maxBytes int64, keep int) (*Auditor, error) {
 	if st, err := f.Stat(); err == nil {
 		a.off = st.Size()
 	}
-	last, err := verifyChain(path, nil, nil)
+	last, _, _, err := verifyChain(path, nil, nil)
 	if err != nil {
 		f.Close()
 		return nil, err
@@ -374,9 +420,11 @@ type VerifyReport struct {
 
 // VerifyAudit re-walks the full chain: every retained rotated file, oldest
 // to newest, plus the current log, checking that each file's head links to
-// the previous file's tip.  For every approval entry it calls the hook with
-// enough stored evidence to re-derive the challenge and re-verify the
-// assertion.  A nil hook checks the chain only.
+// the previous file's tip.  For every entry (in log order) it calls the hook
+// — semantic evidence checks need enroll/submit context seen earlier in the
+// log, not just approve entries.  A nil hook checks the chain only.
+// Approvals counts executed approvals (approve entries with decision
+// "execute"); rejected approvals carry no assertion and are not counted.
 func VerifyAudit(path string, hook func(AuditEntry) error) (VerifyReport, error) {
 	files, err := auditFilesOldestFirst(path)
 	if err != nil {
@@ -385,10 +433,12 @@ func VerifyAudit(path string, hook func(AuditEntry) error) (VerifyReport, error)
 	rep := VerifyReport{}
 	var expected []byte // nil only for the oldest file
 	for _, fp := range files {
-		last, err := verifyChain(fp, hook, expected)
+		last, entries, approvals, err := verifyChain(fp, hook, expected)
 		if err != nil {
 			return VerifyReport{}, fmt.Errorf("%s: %w", filepath.Base(fp), err)
 		}
+		rep.Entries += entries
+		rep.Approvals += approvals
 		if last != "" {
 			h, err := hex.DecodeString(last)
 			if err != nil || len(h) != sha256.Size {
@@ -396,27 +446,6 @@ func VerifyAudit(path string, hook func(AuditEntry) error) (VerifyReport, error)
 			}
 			expected = h
 			rep.LastHash = last
-		}
-		// Count entries for the report.
-		f, err := os.Open(fp)
-		if err != nil {
-			return rep, err
-		}
-		sc := bufio.NewScanner(f)
-		sc.Buffer(make([]byte, 64<<10), 8<<20)
-		for sc.Scan() {
-			var e AuditEntry
-			if json.Unmarshal(sc.Bytes(), &e) == nil {
-				rep.Entries++
-				if e.Event == "approve" && e.Assertion != nil {
-					rep.Approvals++
-				}
-			}
-		}
-		cerr := sc.Err()
-		f.Close()
-		if cerr != nil {
-			return rep, cerr
 		}
 	}
 	return rep, nil
@@ -448,55 +477,64 @@ func auditFilesOldestFirst(path string) ([]string, error) {
 }
 
 // verifyChain is the shared chain walk over ONE file.  It returns the final
-// hash.  expectedPrev, when non-nil, must equal the head entry's prev_hash
-// (cross-file continuity, used by VerifyAudit).  When nil the head may be
-// either the original genesis (prev = zero hash) or a rotation marker, whose
-// prev_hash is the previous file's tip — anything else is a broken chain.
-func verifyChain(path string, hook func(AuditEntry) error, expectedPrev []byte) (string, error) {
+// hash and the entry/approval counts for the report.  expectedPrev, when
+// non-nil, must equal the head entry's prev_hash (cross-file continuity,
+// used by VerifyAudit).  When nil the head may be either the original
+// genesis (prev = zero hash) or a rotation marker, whose prev_hash is the
+// previous file's tip — anything else is a broken chain.  A blank line is
+// corruption, not padding: the writer never emits one.
+func verifyChain(path string, hook func(AuditEntry) error, expectedPrev []byte) (string, int, int, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return "", nil
+			return "", 0, 0, nil
 		}
-		return "", err
+		return "", 0, 0, err
 	}
 	defer f.Close()
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 64<<10), 8<<20)
 	prev := zeroHash
 	line := 0
+	entries, approvals := 0, 0
 	for sc.Scan() {
 		line++
 		if len(sc.Bytes()) == 0 {
-			continue
+			return "", 0, 0, fmt.Errorf("audit: line %d: blank line", line)
 		}
 		var e AuditEntry
 		if err := json.Unmarshal(sc.Bytes(), &e); err != nil {
-			return "", fmt.Errorf("audit: line %d: %w", line, err)
+			return "", 0, 0, fmt.Errorf("audit: line %d: %w", line, err)
+		}
+		if e.PrevHash == "" && e.Hash == "" {
+			// A pre-chain log (entries written before the hash chain
+			// existed) is still evidence, but it proves nothing: report
+			// that instead of a confusing per-field failure.
+			return "", 0, 0, fmt.Errorf("audit: line %d: no hash chain: entry has neither prev_hash nor hash (legacy un-chained log)", line)
 		}
 		gotPrev, err := hex.DecodeString(e.PrevHash)
 		if err != nil || len(gotPrev) != sha256.Size {
-			return "", fmt.Errorf("audit: line %d: malformed prev_hash", line)
+			return "", 0, 0, fmt.Errorf("audit: line %d: malformed prev_hash", line)
 		}
 		switch {
-		case line == 1 && expectedPrev != nil:
+		case entries == 0 && expectedPrev != nil:
 			if !equalBytes(gotPrev, expectedPrev) {
-				return "", fmt.Errorf("audit: line 1: prev_hash does not match the previous log file")
+				return "", 0, 0, fmt.Errorf("audit: line %d: prev_hash does not match the previous log file", line)
 			}
 			prev = gotPrev
-		case line == 1:
+		case entries == 0:
 			if !equalBytes(gotPrev, zeroHash) && e.Event != "rotate" {
-				return "", fmt.Errorf("audit: line 1: prev_hash is neither the genesis zero hash nor a rotate marker")
+				return "", 0, 0, fmt.Errorf("audit: line %d: prev_hash is neither the genesis zero hash nor a rotate marker", line)
 			}
 			prev = gotPrev
 		default:
 			if !equalBytes(gotPrev, prev) {
-				return "", fmt.Errorf("audit: line %d: prev_hash does not match the chain", line)
+				return "", 0, 0, fmt.Errorf("audit: line %d: prev_hash does not match the chain", line)
 			}
 		}
 		canon, err := e.canonical()
 		if err != nil {
-			return "", err
+			return "", 0, 0, err
 		}
 		h := sha256.New()
 		h.Write(prev)
@@ -504,19 +542,26 @@ func verifyChain(path string, hook func(AuditEntry) error, expectedPrev []byte) 
 		want := h.Sum(nil)
 		got, err := hex.DecodeString(e.Hash)
 		if err != nil || !equalBytes(got, want) {
-			return "", fmt.Errorf("audit: line %d: hash does not match the entry", line)
+			return "", 0, 0, fmt.Errorf("audit: line %d: hash does not match the entry", line)
 		}
-		if hook != nil && e.Event == "approve" {
+		if hook != nil {
 			if err := hook(e); err != nil {
-				return "", fmt.Errorf("audit: line %d: %w", line, err)
+				return "", 0, 0, fmt.Errorf("audit: line %d: %w", line, err)
 			}
+		}
+		entries++
+		if e.Event == "approve" && e.Decision == "execute" {
+			approvals++
 		}
 		prev = want
 	}
 	if err := sc.Err(); err != nil {
-		return "", err
+		return "", 0, 0, err
 	}
-	return hex.EncodeToString(prev), nil
+	if entries == 0 {
+		return "", 0, 0, nil
+	}
+	return hex.EncodeToString(prev), entries, approvals, nil
 }
 
 func equalBytes(a, b []byte) bool {

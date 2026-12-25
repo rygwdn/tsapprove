@@ -693,7 +693,7 @@ func TestAuditWriteFailureRollsBackThenFailsClosed(t *testing.T) {
 	if _, err := a.Append(entry("three")); err != nil {
 		t.Fatalf("append after recovery: %v", err)
 	}
-	if _, err := verifyChain(path, nil, nil); err != nil {
+	if _, _, _, err := verifyChain(path, nil, nil); err != nil {
 		t.Fatalf("chain after rollback: %v", err)
 	}
 

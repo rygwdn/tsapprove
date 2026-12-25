@@ -605,6 +605,26 @@ recomputes the chain and re-verifies every stored assertion against the recomput
 challenge — the offline check from §3, runnable on the machine itself. A
 `CloneWarning` event carries the same counter fields with its reason.
 
+TSA-10 evidence: enroll entries (both the admin and bootstrap paths) and
+executed-approval entries also carry `cred_key`, the credential's public
+record (never any secret), and statement-bearing entries carry
+`argv_digest`/`cwd_digest` (SHA-256 of the NUL-joined argv and of the cwd
+string) binding the entry to the executed command. Executed entries add
+`output_truncated`, `timed_out` and `duration_ms`. All TSA-10 fields are
+omitted on entries written before TSA-10, which therefore re-encode
+byte-identically and keep verifying. `audit verify` is offline by default:
+it rebuilds the (identity, device) credential registry from the log's own
+enroll/revoke entries, so historical approvals stay verifiable after a
+credential is revoked, re-checks every entry's statement/challenge/argv/cwd
+consistency, the signing credential's binding, the recorded sign count, and
+that each statement executed at most once — in addition to the hash chain,
+which catches modified, deleted or reordered lines with the first bad line
+number. `audit verify <logfile>` (or `-logfile`, `--offline`) verifies a
+*copied* log plus its rotated siblings against the host binding in the
+config; `--live` restores the pre-TSA-10 behaviour of verifying against the
+live registry. A legacy log written before the hash chain existed is
+reported as `no hash chain` rather than failing per-field.
+
 ---
 
 ## 9. Policy composition and credential lifecycle (TSA-05)

@@ -27,6 +27,9 @@ type ExecResult struct {
 	Stderr    []byte
 	Truncated bool
 	TimedOut  bool
+	// Duration is the wall-clock time the command ran (start to reap),
+	// recorded as execution evidence in the audit log (TSA-10).
+	Duration time.Duration
 }
 
 // Runner executes a validated argv.  It is an interface so tests can observe
@@ -76,6 +79,7 @@ func (ExecRunner) RunStreaming(argv [][]byte, cwd string, env [][2]string, timeo
 	if err := cmd.Start(); err != nil {
 		return res, fmt.Errorf("exec: start: %w", err)
 	}
+	startedAt := time.Now()
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
 
@@ -98,6 +102,7 @@ func (ExecRunner) RunStreaming(argv [][]byte, cwd string, env [][2]string, timeo
 	res.Stdout = out.buf.Bytes()
 	res.Stderr = errb.buf.Bytes()
 	res.Truncated = out.truncated || errb.truncated
+	res.Duration = time.Since(startedAt)
 	switch {
 	case waitErr == nil:
 		res.ExitCode = 0

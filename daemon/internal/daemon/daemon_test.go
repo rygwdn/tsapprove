@@ -7,7 +7,6 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -226,16 +225,7 @@ func (e *testEnv) approve(t *testing.T, id string, en enrolled, identity, assert
 
 func (e *testEnv) verifyAudit(t *testing.T) VerifyReport {
 	t.Helper()
-	rep, err := VerifyAudit(e.cfg.AuditPath, func(entry AuditEntry) error {
-		if entry.Statement == nil || entry.Assertion == nil || entry.Challenge == nil || entry.Identity == nil {
-			return errors.New("approval entry is missing evidence")
-		}
-		stmt, err := base64.StdEncoding.DecodeString(*entry.Statement)
-		if err != nil {
-			return err
-		}
-		return e.wa.VerifyStoredAssertion(*entry.Identity, stmt, []byte(*entry.Assertion))
-	})
+	rep, err := VerifyAuditOffline(e.cfg.AuditPath, e.wa, e.cfg.HostStableID)
 	if err != nil {
 		t.Fatalf("audit verify: %v", err)
 	}

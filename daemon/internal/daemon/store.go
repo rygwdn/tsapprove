@@ -308,6 +308,9 @@ func (s *Store) AddCredential(c Credential) error {
 		Event: "enroll", CredID: strPtr(hex.EncodeToString(c.ID)),
 		Identity: strPtr(c.BoundIdentity), Device: strPtr(c.BoundDevice),
 		Decision: "enrolled",
+		// TSA-10: the credential's public record, so the log itself carries
+		// everything `audit verify` needs after this credential is revoked.
+		CredKey: &c.Key,
 	}); err != nil {
 		delete(s.creds, key)
 		_ = s.persistCredentialsLocked()
@@ -358,6 +361,8 @@ func (s *Store) BootstrapComplete(c Credential) error {
 		Event: "enroll", CredID: strPtr(hex.EncodeToString(c.ID)),
 		Identity: strPtr(c.BoundIdentity), Device: strPtr(c.BoundDevice),
 		Decision: "bootstrap-enrolled",
+		// TSA-10: credential evidence, as on the admin enroll path above.
+		CredKey: &c.Key,
 	}); err != nil {
 		delete(s.creds, key)
 		_ = s.persistCredentialsLocked()
@@ -622,7 +627,8 @@ func (s *Store) SubmitStreaming(argv [][]byte, cwd, reason string, requesterUID 
 		Event: "submit", ID: hex.EncodeToString(id),
 		StatementHash: hex.EncodeToString(p.Challenge),
 		Argv:          stringsOf(argv), Cwd: cwd, Reason: reason,
-		Decision:  "pending",
+		Decision:   "pending",
+		ArgvDigest: argvDigest(stringsOf(argv)), CwdDigest: digestHex([]byte(cwd)),
 		Statement: strPtr(b64(p.Statement)), Challenge: strPtr(hex.EncodeToString(p.Challenge)),
 	}); err != nil {
 		delete(s.records, hex.EncodeToString(id))
@@ -705,6 +711,13 @@ func (s *Store) Approve(id []byte, identity, device string, credID, assertionJSO
 	if p.Status != core.Consumed {
 		return p.snapshot(), core.Verdict{Reason: "ConsumeFailed"}, errors.New("kernel did not consume the approved record")
 	}
+	// TSA-10: the credential record the assertion verified against.  Decide
+	// just proved this (identity, device) pair is enrolled for this credID,
+	// so the record necessarily exists; copy it out before the audit write.
+	// (Read the map directly: Approve holds s.mu and CredentialByID would
+	// deadlock.)
+	credRecord := s.creds[hex.EncodeToString(credID)]
+	credKeyCopy := credRecord.Key
 	if err := s.auditAppend(AuditEntry{
 		Event: "approve", ID: key, StatementHash: hex.EncodeToString(p.Challenge),
 		Argv: stringsOf(p.Argv), Cwd: p.Cwd, Reason: p.Reason,
@@ -712,7 +725,12 @@ func (s *Store) Approve(id []byte, identity, device string, credID, assertionJSO
 		IdentitySource: IdentitySourceSocketClaim,
 		CredID:         strPtr(hex.EncodeToString(credID)),
 		Decision:       "execute",
-		SignCount:      signCount, PrevSignCount: prevSignCount,
+		// TSA-10 evidence: the credential record the assertion verified
+		// against (for offline re-verification after revocation) and the
+		// argv/cwd digests binding this entry to the executed command.
+		CredKey:    &credKeyCopy,
+		ArgvDigest: argvDigest(stringsOf(p.Argv)), CwdDigest: digestHex([]byte(p.Cwd)),
+		SignCount: signCount, PrevSignCount: prevSignCount,
 		SignCountChanged: signCountChanged, CloneWarning: cloneWarning,
 		Statement: strPtr(b64(p.Statement)), Challenge: strPtr(hex.EncodeToString(p.Challenge)),
 		Assertion: strPtr(string(assertionJSON)),
@@ -837,6 +855,11 @@ func (s *Store) RecordExecution(id []byte, res ExecResult, runErr error) error {
 		Event: "execute", ID: key, StatementHash: hex.EncodeToString(p.Challenge),
 		Argv: stringsOf(p.Argv), Cwd: p.Cwd, Reason: p.Reason,
 		Decision: decision, ExitCode: &code,
+		// TSA-10 execution evidence: argv/cwd digests, the output-truncation
+		// and timeout flags, and how long the command ran.
+		ArgvDigest: argvDigest(stringsOf(p.Argv)), CwdDigest: digestHex([]byte(p.Cwd)),
+		OutputTruncated: boolPtr(res.Truncated), TimedOut: boolPtr(res.TimedOut),
+		DurationMS: durationPtr(res.Duration),
 	}); err != nil {
 		s.signalChangeLocked()
 		finishLocked(p, s.clock())
@@ -1067,6 +1090,17 @@ func envBytes(env [][2]string) [][2][]byte {
 }
 
 func strPtr(s string) *string { return &s }
+
+// durationPtr records an execution duration in whole milliseconds for the
+// TSA-10 audit evidence; a negative or zero duration (an injected runner in
+// tests that never ran anything) still records as 0.
+func durationPtr(d time.Duration) *int64 {
+	ms := d.Milliseconds()
+	if ms < 0 {
+		ms = 0
+	}
+	return &ms
+}
 
 func uint32Ptr(v uint32) *uint32 { return &v }
 
