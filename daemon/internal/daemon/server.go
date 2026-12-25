@@ -281,13 +281,24 @@ func (s *Server) rejectConn(conn net.Conn) {
 	_ = conn.Close()
 }
 
-// Close stops accepting, closes every connection still being served (so no
-// handler waits out a read/write deadline), removes the socket, and waits
-// for handlers and in-flight executions.  A listener already closed by
-// context cancellation (Serve's shutdown path) is not an error: Close still
-// owns socket removal and the drain.  It returns promptly even with
-// connections held at the concurrency cap: nothing blocks on slots,
-// deadlines, or client behaviour.
+// shutdownFlushGrace bounds the wait between the shutdown signal and the
+// force-close of still-open connections. Handlers woken by the signal — most
+// notably a streaming handler writing the client's terminal frame for an
+// already-recorded result — finish their final write inside this window
+// rather than into a connection torn down underneath them. It only accrues
+// when a handler is genuinely stuck (e.g. an idle client parked in a read);
+// the force-close after the grace ends those, as before.
+const shutdownFlushGrace = 500 * time.Millisecond
+
+// Close stops accepting, removes the socket, and waits for handlers and
+// in-flight executions. Handlers that can finish promptly do so while their
+// connection is still open; after the bounded shutdownFlushGrace, every
+// remaining connection is force-closed (so no handler waits out a read/write
+// deadline) and the drain completes. A listener already closed by context
+// cancellation (Serve's shutdown path) is not an error: Close still owns
+// socket removal and the drain. It returns promptly even with connections
+// held at the concurrency cap: nothing blocks on slots, deadlines, or client
+// behaviour beyond the grace.
 func (s *Server) Close() error {
 	var err error
 	s.once.Do(func() {
@@ -298,12 +309,29 @@ func (s *Server) Close() error {
 			}
 			_ = os.Remove(s.cfg.SocketPath)
 		}
-		s.mu.Lock()
-		for c := range s.live {
-			_ = c.Close()
+		// Handlers woken by s.closed may be mid-write on a live connection
+		// (a streaming handler flushing the terminal frame of a result that
+		// was already recorded). Closing the connection out from under that
+		// write drops the frame: the client reads EOF instead of its result
+		// (TestSubmitStreamShutdownDeliversCompletedResult, which raced on
+		// loaded runners). Give handlers the bounded grace to finish first;
+		// only a handler that cannot finish (an idle client blocked in a
+		// read, or a stalled write) is force-closed after it.
+		drained := make(chan struct{})
+		go func() {
+			s.wg.Wait()
+			close(drained)
+		}()
+		select {
+		case <-drained:
+		case <-time.After(shutdownFlushGrace):
+			s.mu.Lock()
+			for c := range s.live {
+				_ = c.Close()
+			}
+			s.mu.Unlock()
+			s.wg.Wait()
 		}
-		s.mu.Unlock()
-		s.wg.Wait()
 	})
 	return err
 }
