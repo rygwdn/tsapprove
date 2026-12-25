@@ -271,27 +271,23 @@ func (h *Handler) gateNarrowed(next http.Handler) http.Handler {
 			deny("enrollment-unreadable")
 			return
 		}
-		if len(creds) == 0 {
-			// Fresh mode: the explicit policy decides (deny by default;
-			// an empty allowlist admits nobody).
-			admitted, reason := policy.Authorize(policy.Peer{
-				LoginName: id.LoginName,
-				StableID:  id.StableID,
-				Tags:      id.Tags,
-				Role:      id.Role,
-				IsSelf:    id.IsSelf,
-				IsRouted:  id.IsRouted,
-			}, h.cfg.Policy)
-			if !admitted {
-				deny(reason)
-				return
-			}
-			next.ServeHTTP(w, r)
+		admitted, reason := policy.Authorize(policy.Peer{
+			LoginName: id.LoginName,
+			StableID:  id.StableID,
+			Tags:      id.Tags,
+			Role:      id.Role,
+			IsSelf:    id.IsSelf,
+			IsRouted:  id.IsRouted,
+		}, h.cfg.Policy)
+		if !admitted {
+			deny(reason)
 			return
 		}
-		// Managed mode: narrowed to the durably enrolled.
-		if !identityEnrolled(creds, id.LoginName) {
-			deny("unenrolled")
+		// A configured policy and the enrolled identity/device pair are
+		// conjunctive. Registry state is fetched for every request so removal
+		// and revocation take effect on the next admission.
+		if !identityDeviceEnrolled(creds, id.LoginName, id.StableID) {
+			deny("unenrolled-device")
 			return
 		}
 		next.ServeHTTP(w, r)
@@ -304,6 +300,15 @@ func (h *Handler) gateNarrowed(next http.Handler) http.Handler {
 func identityEnrolled(creds []protocol.CredentialInfo, identity string) bool {
 	for _, c := range creds {
 		if c.BoundIdentity == identity {
+			return true
+		}
+	}
+	return false
+}
+
+func identityDeviceEnrolled(creds []protocol.CredentialInfo, identity, device string) bool {
+	for _, c := range creds {
+		if c.BoundIdentity == identity && c.BoundDevice == device {
 			return true
 		}
 	}

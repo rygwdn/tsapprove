@@ -28,6 +28,7 @@ const (
 	MethodEnrollBegin    = "enroll_begin"
 	MethodEnrollFinish   = "enroll_finish"
 	MethodCredList       = "cred_list"
+	MethodCredRevoke     = "cred_revoke"
 	MethodWatch          = "watch"
 	MethodBootstrapBegin = "bootstrap_begin"
 	MethodBootstrapClaim = "bootstrap_claim"

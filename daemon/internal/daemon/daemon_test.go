@@ -206,7 +206,7 @@ func (e *testEnv) submit(t *testing.T, argv []string) Response {
 // assertion produces a WebAuthn assertion for the pending record's challenge.
 func (e *testEnv) assertion(t *testing.T, id string, en enrolled, identity string) string {
 	t.Helper()
-	begin := e.srv.handle(userPeer(), Request{Method: MethodApproveBegin, ID: id, Identity: identity})
+	begin := e.srv.handle(userPeer(), Request{Method: MethodApproveBegin, ID: id, Identity: identity, Device: e.device})
 	if !begin.OK {
 		t.Fatalf("approve_begin: %s", begin.Error)
 	}
@@ -333,7 +333,7 @@ func TestSyntheticCeremonyOverSocket(t *testing.T) {
 		t.Fatalf("submit response is missing statement data: %+v", sub)
 	}
 
-	begin := c.call(t, Request{Method: MethodApproveBegin, ID: sub.ID, Identity: "alice"})
+	begin := c.call(t, Request{Method: MethodApproveBegin, ID: sub.ID, Identity: "alice", Device: e.device})
 	if !begin.OK {
 		t.Fatalf("approve_begin: %s", begin.Error)
 	}
@@ -372,6 +372,50 @@ func TestSyntheticCeremonyOverSocket(t *testing.T) {
 				t.Fatalf("approve audit identity_source = %q, want %q", entry.IdentitySource, IdentitySourceSocketClaim)
 			}
 		}
+	}
+}
+
+func TestRemovedIdentityAndOtherDeviceDeniedForBothDecisions(t *testing.T) {
+	e := newTestEnv(t, nil)
+	e.enroll(t, "alice")
+	sub := e.submit(t, []string{"/bin/echo", "pair"})
+	if !sub.OK {
+		t.Fatalf("submit: %s", sub.Error)
+	}
+	for _, method := range []string{MethodApproveBegin, MethodDeny} {
+		resp := e.srv.handle(userPeer(), Request{Method: method, ID: sub.ID, Identity: "alice", Device: "device-other"})
+		if resp.OK {
+			t.Fatalf("%s admitted another device", method)
+		}
+	}
+	e.srv.cfg.Policy.Identities = []string{"someone-else"}
+	for _, method := range []string{MethodApproveBegin, MethodDeny} {
+		resp := e.srv.handle(userPeer(), Request{Method: method, ID: sub.ID, Identity: "alice", Device: e.device})
+		if resp.OK {
+			t.Fatalf("%s admitted an identity removed from policy", method)
+		}
+	}
+}
+
+func TestCredentialRevocationIsAtomicAndImmediate(t *testing.T) {
+	e := newTestEnv(t, nil)
+	en := e.enroll(t, "alice")
+	idHex := hex.EncodeToString(en.id)
+	if err := e.store.RevokeCredential(idHex); err != nil {
+		t.Fatalf("revoke: %v", err)
+	}
+	if _, ok := e.store.CredentialByID(en.id); ok {
+		t.Fatal("revoked credential remains in memory")
+	}
+	reopened, err := NewStore(e.cfg, e.audit, e.trace, e.clock.Now, ExecRunner{})
+	if err != nil {
+		t.Fatalf("reload registry: %v", err)
+	}
+	if _, ok := reopened.CredentialByID(en.id); ok {
+		t.Fatal("revoked credential remains on disk")
+	}
+	if got := e.srv.handle(rootPeer(), Request{Method: MethodCredRevoke, ID: idHex}); got.OK {
+		t.Fatal("second revoke unexpectedly succeeded")
 	}
 }
 

@@ -367,6 +367,33 @@ func (s *Store) BootstrapComplete(c Credential) error {
 	return nil
 }
 
+// RevokeCredential removes a credential from the authoritative registry in one
+// durable atomic replacement. A successful return means subsequent daemon
+// operations cannot use it, including assertions already in flight.
+func (s *Store) RevokeCredential(idHex string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	id, err := hex.DecodeString(idHex)
+	if err != nil || len(id) == 0 {
+		return errors.New("credential id is malformed")
+	}
+	key := hex.EncodeToString(id)
+	c, ok := s.creds[key]
+	if !ok {
+		return errors.New("credential is not registered")
+	}
+	delete(s.creds, key)
+	if err := s.persistCredentialsLocked(); err != nil {
+		s.creds[key] = c
+		return err
+	}
+	if err := s.auditAppend(AuditEntry{Event: "revoke", CredID: strPtr(key), Identity: strPtr(c.BoundIdentity), Device: strPtr(c.BoundDevice), Decision: "revoked"}); err != nil {
+		return fmt.Errorf("credential revoked but audit append failed: %w", err)
+	}
+	s.signalChangeLocked()
+	return nil
+}
+
 // UpdateCredentialSignCount stores the authenticator's new signature counter
 // after a successful assertion (clone detection is go-webauthn's boundary).
 func (s *Store) UpdateCredentialSignCount(id []byte, count uint32) error {

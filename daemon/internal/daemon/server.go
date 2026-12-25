@@ -607,7 +607,7 @@ func (s *Server) authorizePeer(pc PeerCred, method string) bool {
 		MethodBootstrapClaim, MethodBootstrapFin, MethodCredList, MethodWatch:
 		return root || (s.cfg.UIUID != 0 && pc.UID == s.cfg.UIUID)
 	case MethodEnrollBegin, MethodEnrollFinish,
-		MethodBootstrapBegin:
+		MethodBootstrapBegin, MethodCredRevoke:
 		return root
 	}
 	return false
@@ -641,6 +641,18 @@ func (s *Server) handle(pc PeerCred, req Request) Response {
 		return s.handleEnrollFinish(req)
 	case MethodCredList:
 		return Response{OK: true, Credentials: s.store.ListCredentials()}
+	case MethodCredRevoke:
+		if id, err := hex.DecodeString(req.ID); err != nil || len(id) == 0 || len(id) > 1024 {
+			return errResponse("credential id is malformed")
+		}
+		if err := s.store.RevokeCredential(req.ID); err != nil {
+			return errResponse("%v", err)
+		}
+		s.enrollMu.Lock()
+		s.enrollments = map[string]*enrollSession{}
+		s.bootstrap = nil
+		s.enrollMu.Unlock()
+		return Response{OK: true, CredID: req.ID, Status: "revoked"}
 	case MethodBootstrapBegin:
 		return s.handleBootstrapBegin()
 	case MethodBootstrapClaim:
@@ -766,11 +778,16 @@ func (s *Server) checkPolicyIdentity(identity string) error {
 // Approval afterwards still requires an actual verified passkey assertion
 // (BeginLogin/FinishLogin, user verification required); this gate only
 // decides who may start the ceremony.
-func (s *Server) checkApprover(identity string) error {
-	if len(s.store.CredentialsFor(identity)) > 0 {
-		return nil
+func (s *Server) checkApprover(identity, device string) error {
+	if err := s.checkPolicyIdentity(identity); err != nil {
+		return err
 	}
-	return s.checkPolicyIdentity(identity)
+	for _, c := range s.store.ListCredentials() {
+		if c.BoundIdentity == identity && c.BoundDevice == device {
+			return nil
+		}
+	}
+	return errors.New("no enrolled credential for this identity and device")
 }
 
 // policyConfigured reports whether the config carries an explicit principal
@@ -802,7 +819,10 @@ func (s *Server) handleApproveBegin(req Request) Response {
 	if err := validateIdentity(req.Identity); err != nil {
 		return errResponse("%v", err)
 	}
-	if err := s.checkApprover(req.Identity); err != nil {
+	if err := validateDevice(req.Device); err != nil {
+		return errResponse("%v", err)
+	}
+	if err := s.checkApprover(req.Identity, req.Device); err != nil {
 		return errResponse("%v", err)
 	}
 	snap, ok := s.store.Result(id, 0)
@@ -837,7 +857,10 @@ func (s *Server) handleApprove(req Request) Response {
 	if err := validateBlob("assertion", req.Assertion); err != nil {
 		return errResponse("%v", err)
 	}
-	if err := s.checkApprover(req.Identity); err != nil {
+	if err := validateDevice(req.Device); err != nil {
+		return errResponse("%v", err)
+	}
+	if err := s.checkApprover(req.Identity, req.Device); err != nil {
 		return errResponse("%v", err)
 	}
 	snap, ok := s.store.Result(id, 0)
@@ -933,7 +956,10 @@ func (s *Server) handleDeny(req Request) Response {
 	if err := validateDevice(req.Device); err != nil {
 		return errResponse("%v", err)
 	}
-	if err := s.checkApprover(req.Identity); err != nil {
+	if err := validateDevice(req.Device); err != nil {
+		return errResponse("%v", err)
+	}
+	if err := s.checkApprover(req.Identity, req.Device); err != nil {
 		return errResponse("%v", err)
 	}
 	if _, err := s.store.Deny(id, req.Identity, req.Device); err != nil {
