@@ -132,6 +132,25 @@ jobs:
         working-directory: daemon
         run: go test -run '^$' -fuzz FuzzProtocolLine -fuzztime=30s ./internal/daemon
 
+  root-e2e:
+    # Real-root paths the unprivileged test job cannot reach (SPEC.md §7):
+    # root setup staging, TSA-13 refusals, a root daemon executing an
+    # approved command, TSA-02, and systemd-analyze verify (TSA-16).
+    # Runs in a root container; scripts/root-e2e.sh installs its own
+    # packages and generates the Dafny kernel when coregen is absent.
+    # Informational for now: continue-on-error and deliberately NOT in any
+    # other job's needs, so it cannot gate a release while it proves out.
+    name: Root e2e (docker, informational)
+    runs-on: ubuntu-24.04
+    continue-on-error: true
+    timeout-minutes: 30
+    container:
+      image: golang:1.27.5-bookworm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run root e2e in container
+        run: bash scripts/root-e2e.sh
+
   release-build:
     name: Release build (${{ matrix.goos }}/${{ matrix.goarch }})
     if: startsWith(github.ref, 'refs/tags/v')
