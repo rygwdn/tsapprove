@@ -69,7 +69,9 @@ jobs:
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '17'
+          # Apalache 0.62.4 (pulled by quint verify) is built for Java 21;
+          # Java 17 loads it and dies with UnsupportedClassVersionError.
+          java-version: '21'
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 8.0.x
