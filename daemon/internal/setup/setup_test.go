@@ -640,7 +640,7 @@ func TestRunReusesHostIDFromConfig(t *testing.T) {
 	ops := newFakeOps()
 	ops.groups[DefaultGroupName] = 4242
 	var bootCalls []string
-	res, err := Run(p2, ops, fakeLogin, openBoot(&bootCalls, BootstrapOpened), &bytes.Buffer{})
+	_, err := Run(p2, ops, fakeLogin, openBoot(&bootCalls, BootstrapOpened), &bytes.Buffer{})
 	if err != nil {
 		t.Fatalf("second run: %v (bootCalls=%v)", err, bootCalls)
 	}
@@ -656,11 +656,13 @@ func TestRunReusesHostIDFromConfig(t *testing.T) {
 	if !daemonRegistered {
 		t.Fatalf("daemon must register from the config-recorded ID: %v", ops.registered)
 	}
-	// the reused value must not rewrite the config
-	for _, w := range res.Written {
-		if strings.HasSuffix(w, "config.toml") {
-			t.Fatalf("re-run rewrote the config: %v", res.Written)
-		}
+	// apply upgrades the staged zero UI UID to the exact account UID.
+	cfg, err := os.ReadFile(filepath.Join(prefix, "etc/tsapprove/config.toml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(cfg), "ui_uid = 0") || !strings.Contains(string(cfg), "ui_uid = 1000") {
+		t.Fatalf("apply did not install the provisioned UI authority:\n%s", cfg)
 	}
 }
 

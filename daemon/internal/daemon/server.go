@@ -434,21 +434,21 @@ func (s *Server) safeHandle(pc PeerCred, req Request) (resp Response) {
 // authorizePeer applies the socket's credential gates (SPEC.md §6, §7).  The
 // uid/gid come from the kernel, never from the request.
 //
-// cred_list is approver-gated, not root-only: it is the durable registry the
-// tailnet UI reads on every normal-route request to enforce the managed-mode
-// narrowing (see ui/app), and it carries no key material — only credential
-// IDs, the (identity, device) pairs they are bound to, labels and creation
-// times.  Root (the `tsapprove` CLI, `audit`, setup) keeps its access; this
-// only widens the reader set to the same local group that may already see
-// pending records and approve/deny over this socket.
+// cred_list is UI-only: it is the durable registry the tailnet UI reads on
+// every normal-route request to enforce managed-mode narrowing. The kernel
+// peer UID must match the provisioned service account exactly. Requester and
+// approver methods retain their independent gates; enrollment and bootstrap
+// management remain root-only.
 func (s *Server) authorizePeer(pc PeerCred, method string) bool {
 	root := pc.UID == 0
 	approver := root || pc.InGroup(s.cfg.ApproverGID) || pc.InGroup(s.cfg.SocketGID)
 	switch method {
 	case MethodPing, MethodSubmit, MethodSubmitStream, MethodResult:
 		return true
+	case MethodCredList:
+		return root || (s.cfg.UIUID != 0 && pc.UID == s.cfg.UIUID)
 	case MethodPending, MethodApproveBegin, MethodApprove, MethodDeny,
-		MethodBootstrapClaim, MethodBootstrapFin, MethodCredList, MethodWatch:
+		MethodBootstrapClaim, MethodBootstrapFin, MethodWatch:
 		return approver
 	case MethodEnrollBegin, MethodEnrollFinish,
 		MethodBootstrapBegin:

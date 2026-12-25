@@ -21,6 +21,8 @@ host_stable_id = "00000000000000000000000000000000000000000000000000000000000000
 # of approver_gid may approve/deny over the socket.  Root always passes.
 socket_gid = 20
 approver_gid = 20
+# Exact UID of the unprivileged tsapprove UI service account.
+ui_uid = 420
 
 ttl_seconds = 300
 exec_timeout_seconds = 300

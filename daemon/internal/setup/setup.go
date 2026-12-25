@@ -322,6 +322,25 @@ func Run(p Plan, ops Ops, login LoginFunc, boot BootstrapFunc, out io.Writer) (*
 	if err != nil {
 		return nil, err
 	}
+	// Dev staging has no managed service account, so bind the config to the
+	// current non-root developer UID explicitly. A normal install must resolve
+	// the provisioned account before it can emit an authority-bearing config.
+	if p.Dev {
+		if p.UIUID == 0 {
+			p.UIUID = uint32(os.Getuid())
+		}
+		if p.UIUID == 0 {
+			return nil, errors.New("setup: -dev requires a non-root UI UID")
+		}
+	} else if !p.ApplySystem {
+		uid, _, ok, err := ops.LookupUser(uiUser)
+		if err != nil {
+			return nil, fmt.Errorf("setup: looking up UI user %s: %w", uiUser, err)
+		}
+		if ok {
+			p.UIUID = uid
+		}
+	}
 
 	// ---- 2. directories
 	for _, d := range []struct {
@@ -468,7 +487,12 @@ func Run(p Plan, ops Ops, login LoginFunc, boot BootstrapFunc, out io.Writer) (*
 	if err != nil {
 		return nil, err
 	}
-	wrote, err := writeIdempotent(t.configPath, createdBySetupNote+cfgText, p.Force, 0o600)
+	// A staged system config deliberately has ui_uid = 0 when no service
+	// account exists yet, so the daemon fails closed if it is started early.
+	// Upgrade that generated config automatically when --apply creates
+	// the account and supplies its exact kernel UID.
+	forceConfig := p.Force || (p.ApplySystem && generatedConfigNeedsUIUID(t.configPath))
+	wrote, err := writeIdempotent(t.configPath, createdBySetupNote+cfgText, forceConfig, 0o600)
 	if err != nil {
 		return nil, err
 	}
@@ -726,6 +750,7 @@ func renderConfig(p Plan, t targets, group string, gid uint32, hostID string) (s
 		"HostStableID": hostID,
 		"SocketGID":    gid,
 		"ApproverGID":  gid,
+		"UIUID":        p.UIUID,
 		"FQDN":         p.FQDN,
 		"Identities":   p.PolicyIdentities,
 		"RequiredRole": DefaultPolicyRole,
@@ -747,11 +772,12 @@ creds_file = "{{.StateDir}}/creds.json"
 # from the tailnet admin console — never copied from another host.
 host_stable_id = "{{.HostStableID}}"
 
-# Groups (numeric GIDs): the socket is owned by socket_gid (0660), and
-# members of approver_gid may approve/deny over the socket. Root always
-# passes.
+# socket_gid owns the socket (0660); approver_gid gates approval methods.
+# ui_uid is the exact kernel-authenticated UID allowed to read the credential
+# registry for UI admission narrowing. Root retains management access.
 socket_gid = {{.SocketGID}}
 approver_gid = {{.ApproverGID}}
+ui_uid = {{.UIUID}}
 
 ttl_seconds = 300
 exec_timeout_seconds = 300
@@ -864,7 +890,22 @@ func relTo(t targets, path string) string {
 	return path
 }
 
-// writeIdempotent writes path only when the content differs (or the file is
+// generatedConfigNeedsUIUID reports whether setup's staging output still
+// has the deliberate zero UI UID and can be upgraded during --apply.
+func generatedConfigNeedsUIUID(path string) bool {
+	b, err := os.ReadFile(path)
+	if err != nil || !strings.HasPrefix(string(b), createdBySetupNote) {
+		return false
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		if strings.TrimSpace(line) == "ui_uid = 0" {
+			return true
+		}
+	}
+	return false
+}
+
+// writeIdempotent writes path only when content differs (or the file is
 // missing, or force is set). It returns whether the file was written.
 func writeIdempotent(path, content string, force bool, mode os.FileMode) (bool, error) {
 	old, err := os.ReadFile(path)

@@ -34,6 +34,7 @@ type Config struct {
 
 	SocketGID   uint32 // group that owns the socket (root:tsapprove 0660)
 	ApproverGID uint32 // group allowed to approve/deny over the socket
+	UIUID       uint32 // exact kernel-authenticated UI service uid; zero is invalid
 
 	RPID          string
 	Origin        string
@@ -173,6 +174,7 @@ func LoadConfig(path string) (Config, error) {
 	}{
 		{"daemon.socket_gid", &cfg.SocketGID},
 		{"daemon.approver_gid", &cfg.ApproverGID},
+		{"daemon.ui_uid", &cfg.UIUID},
 	} {
 		if err := u32(f.key, f.dst); err != nil {
 			return cfg, err
@@ -261,6 +263,9 @@ func (c Config) Validate() error {
 	}
 	if len(c.HostStableID) != 32 {
 		return errors.New("config: daemon.host_stable_id is required (32 bytes)")
+	}
+	if c.UIUID == 0 {
+		return errors.New("config: daemon.ui_uid is required and must be nonzero (the UI authority is kernel-authenticated)")
 	}
 	if c.RPID == "" || c.Origin == "" {
 		return errors.New("config: webauthn.rp_id and webauthn.origin are required")

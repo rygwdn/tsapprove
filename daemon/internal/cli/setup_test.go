@@ -351,6 +351,7 @@ func writeTestConfig(t *testing.T, socket string) string {
 socket = "` + socket + `"
 state_dir = "` + t.TempDir() + `"
 host_stable_id = "` + strings.Repeat("1", 64) + `"
+ui_uid = 1
 
 [webauthn]
 rp_id = "approve.example.ts.net"

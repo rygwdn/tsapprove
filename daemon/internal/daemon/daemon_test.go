@@ -80,6 +80,7 @@ func newTestEnv(t *testing.T, mutate func(*Config)) *testEnv {
 	cfg.SweepInterval = time.Hour
 	gid := uint32(os.Getgid())
 	cfg.SocketGID, cfg.ApproverGID = gid, gid
+	cfg.UIUID = 4242
 	cfg.RPID = "approve.example.ts.net"
 	cfg.Origin = "https://approve.example.ts.net"
 	cfg.Policy = core.Policy{RequiredRole: "approver", Identities: []string{"alice"}}
@@ -818,6 +819,7 @@ state_dir = "` + dir + `"
 host_stable_id = "` + host + `"
 ttl_seconds = 60
 socket_gid = 20
+ui_uid = 31
 
 [webauthn]
 rp_id = "approve.example.ts.net"
@@ -835,11 +837,18 @@ tags = []
 	if err != nil {
 		t.Fatalf("LoadConfig: %v", err)
 	}
-	if cfg.TTL != time.Minute || cfg.SocketGID != 20 || len(cfg.Policy.Identities) != 2 {
+	if cfg.TTL != time.Minute || cfg.SocketGID != 20 || cfg.UIUID != 31 || len(cfg.Policy.Identities) != 2 {
 		t.Fatalf("unexpected config: %+v", cfg)
 	}
 	if !bytes.Equal(cfg.HostStableID, bytes.Repeat([]byte{0xab}, 32)) {
 		t.Fatalf("host id = %x", cfg.HostStableID)
+	}
+	oldConfig := strings.Replace(body, "ui_uid = 31\n", "", 1)
+	if err := os.WriteFile(path, []byte(oldConfig), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadConfig(path); err == nil || !strings.Contains(err.Error(), "daemon.ui_uid is required") {
+		t.Fatalf("config without UI authority did not fail closed: %v", err)
 	}
 	bad := strings.Replace(body, "ttl_seconds = 60", "ttl_seconds = 60\ntypo_key = 1", 1)
 	if err := os.WriteFile(path, []byte(bad), 0o600); err != nil {
