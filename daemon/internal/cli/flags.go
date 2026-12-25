@@ -40,5 +40,3 @@ func durFlag(fs *flag.FlagSet, long, short string, def time.Duration, usage stri
 	}
 	return p
 }
-
-

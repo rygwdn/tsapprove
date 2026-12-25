@@ -61,9 +61,9 @@ func sampleStatementWithReason(reason []byte) Statement.Statement {
 		seqNat(bytes.Repeat([]byte{0x11}, 32)), // hostStableId
 		seqNat(bytes.Repeat([]byte{0x22}, 16)), // approvalId
 		seqNat(bytes.Repeat([]byte{0x33}, 16)), // nonce
-		dafny.IntOfInt64(1700000000),          // issuedAt
-		dafny.IntOfInt64(1700000300),          // expiresAt
-		dafny.IntOfInt64(1000),                // requesterUid
+		dafny.IntOfInt64(1700000000),           // issuedAt
+		dafny.IntOfInt64(1700000300),           // expiresAt
+		dafny.IntOfInt64(1000),                 // requesterUid
 		argv,
 		seqNat([]byte("/srv/app")),
 		env,
