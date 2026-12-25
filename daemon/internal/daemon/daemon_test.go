@@ -783,8 +783,14 @@ func TestCheckPrivateFile(t *testing.T) {
 	if fi, err = os.Stat(path); err != nil {
 		t.Fatal(err)
 	}
-	if err := checkPrivateFile(path, fi, 0); err != nil {
-		t.Fatalf("root rejected a 0600 file: %v", err)
+	// A 0600 file is acceptable to a simulated root run only when it is
+	// actually root-owned (TSA-13): a test process running as a regular
+	// user owns its temp file, so root must refuse it; when the suite
+	// itself runs as root, the file really is root-owned and is accepted.
+	if err := checkPrivateFile(path, fi, 0); os.Getuid() == 0 && err != nil {
+		t.Fatalf("root rejected a 0600 root-owned file: %v", err)
+	} else if os.Getuid() != 0 && err == nil {
+		t.Fatal("root accepted a 0600 file owned by a non-root uid")
 	}
 }
 

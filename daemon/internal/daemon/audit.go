@@ -38,12 +38,12 @@ type AuditEntry struct {
 	// independently verified tailnet identity.  The passkey assertion, not
 	// this string, is the authority; the field keeps the audit honest.
 	IdentitySource string  `json:"identity_source,omitempty"`
-	CredID        *string  `json:"cred_id"`
-	Decision      string   `json:"decision"`
-	RejectReason  string   `json:"reject_reason"`
-	ExitCode      *int     `json:"exit_code"`
-	PrevHash      string   `json:"prev_hash"`
-	Hash          string   `json:"hash"`
+	CredID         *string `json:"cred_id"`
+	Decision       string  `json:"decision"`
+	RejectReason   string  `json:"reject_reason"`
+	ExitCode       *int    `json:"exit_code"`
+	PrevHash       string  `json:"prev_hash"`
+	Hash           string  `json:"hash"`
 
 	// Evidence kept so `audit verify` can re-derive the challenge from the
 	// statement and re-verify the stored assertion offline (SPEC.md §3, §8).
@@ -108,6 +108,30 @@ var zeroHash = make([]byte, sha256.Size)
 // verified WebAuthn assertion against a credential bound to that identity.
 const IdentitySourceSocketClaim = "unix-socket-claim"
 
+// openAuditFile opens (creating if needed) the audit log without following
+// a symlinked final component, verifies the handle is a regular file, and
+// forces 0600.  Every audit open — initial, rotation, and rollback — goes
+// through here so a planted symlink can never redirect root appends (and
+// the chmod) to an arbitrary target.
+func openAuditFile(path string) (*os.File, error) {
+	f, err := openTrustedFile(path, os.O_CREATE|os.O_RDWR|os.O_APPEND)
+	if err != nil {
+		return nil, err
+	}
+	// The audit log carries the signed approval history: on a root run it
+	// must be a root-owned 0600 regular file, checked on the handle we
+	// opened (never a path stat, which races the open).
+	if err := checkOpenedPrivateFile(path, f, os.Geteuid()); err != nil {
+		f.Close()
+		return nil, err
+	}
+	if err := f.Chmod(0o600); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
 // OpenAuditor opens (creating if needed) an audit log without rotation and
 // resumes from its chain.
 func OpenAuditor(path string) (*Auditor, error) {
@@ -119,17 +143,13 @@ func OpenAuditor(path string) (*Auditor, error) {
 // startup error.  maxBytes > 0 enables rotation with keep rotated files
 // retained (disk usage bounded at roughly (keep+1) * maxBytes).
 func OpenAuditorQuota(path string, maxBytes int64, keep int) (*Auditor, error) {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	if err := ensurePrivateDir(filepath.Dir(path)); err != nil {
 		return nil, err
 	}
 	_, statErr := os.Stat(path)
 	created := errors.Is(statErr, os.ErrNotExist)
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o600)
+	f, err := openAuditFile(path)
 	if err != nil {
-		return nil, err
-	}
-	if err := f.Chmod(0o600); err != nil {
-		f.Close()
 		return nil, err
 	}
 	if created {
@@ -279,11 +299,10 @@ func (a *Auditor) rotateLocked() error {
 	if err := os.Rename(a.path, a.path+".1"); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return a.failRotate(fmt.Errorf("rotate %s: %w", a.path, err))
 	}
-	f, err := os.OpenFile(a.path, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o600)
+	f, err := openAuditFile(a.path)
 	if err != nil {
 		return a.failRotate(err)
 	}
-	_ = f.Chmod(0o600)
 	if d, err := os.Open(filepath.Dir(a.path)); err == nil {
 		_ = d.Sync()
 		d.Close()

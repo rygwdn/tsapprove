@@ -22,16 +22,52 @@ const (
 	UILogPath     = "/var/log/tsapprove-ui.log"
 )
 
-// ensureLogFile creates path if missing and hands it to uid/gid.
+// ensureLogFile creates path if missing and hands it to uid/gid.  It refuses
+// to write through a symlink (TSA-13): a root setup that chmods/chowns
+// through a planted link would retarget an arbitrary file.
 func ensureLogFile(path string, uid, gid uint32) error {
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o640)
+	var prev os.FileInfo
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY|flagNoFollow, 0o640)
 	if err != nil {
+		return err
+	}
+	prev, err = f.Stat()
+	if err != nil {
+		f.Close()
 		return err
 	}
 	if err := f.Close(); err != nil {
 		return err
 	}
-	return os.Chown(path, int(uid), int(gid))
+	if prev.Mode()&os.ModeSymlink != 0 || !prev.Mode().IsRegular() {
+		return fmt.Errorf("refusing %s: not a regular file (%s)", path, prev.Mode().Type())
+	}
+	if err := os.Chown(path, int(uid), int(gid)); err != nil {
+		return err
+	}
+	return nil
+}
+
+// ensureDirMode strips group/other bits from a directory's mode down to
+// want, and never loosens a mode that is already more restrictive.  It
+// refuses a symlinked final component before touching anything: chmod
+// through a root-run symlink would rewrite the target's mode.  An existing
+// file (not a directory) is refused — it is not a place to plant entries.
+func ensureDirMode(dir string, want os.FileMode) error {
+	fi, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("refusing directory %s: it is a symlink", dir)
+	}
+	if !fi.IsDir() {
+		return fmt.Errorf("refusing directory %s: not a directory", dir)
+	}
+	if perm := fi.Mode().Perm(); perm&^want != 0 {
+		return os.Chmod(dir, perm&want)
+	}
+	return nil
 }
 
 // HostStableID docs live on the Plan field in setup.go.
