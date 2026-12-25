@@ -154,6 +154,12 @@ note "config root:0600, socket_gid=$GROUP_GID, units staged"
   -fqdn "$FQDN" -host-stable-id "$HOST_STABLE_ID" -policy-identities "$IDENTITY" >"$WORK/setup2.out" 2>&1 || fail "root setup rerun"
 grep -q "left unchanged" "$WORK/setup2.out" || fail "root setup rerun not idempotent: $(cat "$WORK/setup2.out")"
 note "rerun idempotent"
+# Setup's os.MkdirAll gives created PARENTS the leaf's 0700 mode, so a fresh
+# prefix has $PREFIX/var and $PREFIX/var/run root:root 0700 — the UI/requester
+# could never traverse to the socket. On a system install /var/run pre-exists
+# at 0755, so mirror that here. (Setup creating 0700 parents in prefix mode is
+# a wart; tracked for follow-up.)
+chmod 755 "$PREFIX/var" "$PREFIX/var/run"
 
 step "TSA-13 refusals under real root (daemon must not start)"
 expect_refusal() {
