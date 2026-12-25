@@ -42,10 +42,16 @@ State variables (SPEC §5 plus supporting shadow state):
 | `prevConsumed`, `prevAuditLen` | previous-state snapshot, for monotonicity |
 
 Actions: `submit`, `authorize`, `enroll`, `openEnrollWindow`,
-`closeEnrollWindow`, `bootstrapBegin`, `bootstrapClaim`, `bootstrapEnroll`,
-`approve`, `deny`, `expire`, `execute`, `tick`, and
-`step`, which nondeterministically picks one. Every action assigns every
-variable explicitly, so there is no implicit stuttering.
+`closeEnrollWindow`, `bootstrapBegin`, `bootstrapRevoke`, `bootstrapClaim`,
+`bootstrapEnroll`, `verifyAssertion`, `approve`, `deny`, `expire`, `execute`,
+`tick`, and `step`, which nondeterministically picks one. Every action assigns
+every variable explicitly, so there is no implicit stuttering. TSA-07 shadow
+state (`execRefOf`, `windowOpenedBy`, `bootstrapBy`/`bootstrapKey`/
+`bootstrapExpires`, `claimIdentity`/`claimDevice`/`claimKeyOK`/`claimFresh`/
+`claimsIssued`, `bootstrapCred`, `verifiedChallenge`, `spawnAudited`,
+`liveVerify`, `verifiedBy`/`verifiedDevice`, `approvedVerified`,
+`spawnDeadlineOf`, `spawnedBy`/`spawnedRef`, `audited`) is in the model but not
+tabulated above.
 
 The `*` shadow variables exist only so that temporal properties become
 single-state invariants Apalache can check: `prevConsumed`/`prevAuditLen`
@@ -66,7 +72,7 @@ Apalache needs finite domains; the simulator uses the same bounds:
 | statement hashes | `{"h0", "h1", "h2"}` |
 | enrollment origins | `{"console", "remote"}` |
 | TTL | 3 steps |
-| clock | ticks by 1 from 0, capped at 6 (`MAX_NOW`) |
+| clock | ticks by 1 from 0, capped at 10 (`MAX_NOW`) |
 
 ## Invariants
 
@@ -140,9 +146,11 @@ at 6 steps with the bounds above.
 
 ### Witness runs
 
-`spec/tsapprove.qnt` also contains four `run` definitions ending in
-`Test`; they are not invariants but executable traces proving the safe states
-are reachable (so the invariant checks are not vacuous):
+`spec/tsapprove.qnt` also contains six `run` definitions ending in
+`Test` (`happyPathTest`, `bootstrapPathTest`, `bootstrapRotateTest`,
+`bootstrapRevokeTest`, `expiryPathTest`, `denialPathTest`); they are not
+invariants but executable traces proving the safe states are reachable (so the
+invariant checks are not vacuous):
 
 ```sh
 $Q test spec/tsapprove.qnt
@@ -152,10 +160,12 @@ $Q test spec/tsapprove.qnt
 tsapprove
     ok happyPathTest passed 1 test(s)
     ok bootstrapPathTest passed 1 test(s)
+    ok bootstrapRotateTest passed 1 test(s)
+    ok bootstrapRevokeTest passed 1 test(s)
     ok expiryPathTest passed 1 test(s)
     ok denialPathTest passed 1 test(s)
 
-  4 passing (69ms)
+  6 passing (69ms)
 ```
 
 ## Mutants
