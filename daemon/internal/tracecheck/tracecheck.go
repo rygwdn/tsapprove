@@ -371,6 +371,14 @@ func (r *replayer) apply(ev Event) error {
 	case "approve_rejected":
 		// Not a model transition: the daemon rejects before consuming.
 		return nil
+	case "clone_warning":
+		// Not a model transition: the signature counter is outside the
+		// Quint model (spec/README.md, "sign_count" is out of scope), and a
+		// CloneWarning neither consumes nor rejects anything — it only
+		// appends an audit entry, which the model does not count either
+		// (enrolment entries are not counted today).  Treated like
+		// approve_rejected: replayable, no state change.
+		return nil
 	case "deny":
 		id, err := r.abstractID(ev.ID)
 		if err != nil {

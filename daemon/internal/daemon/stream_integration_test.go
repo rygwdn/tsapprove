@@ -108,7 +108,7 @@ func TestSubmitStreamConsumedIsNotTerminalUntilResult(t *testing.T) {
 	defer conn.Close()
 	id, _ := parseHexID(sub.ID, 16)
 	assertion := e.assertion(t, sub.ID, en, "alice")
-	_, verdict, err := e.store.Approve(id, "alice", e.device, en.id, []byte(assertion))
+	_, verdict, err := e.store.Approve(id, "alice", e.device, en.id, []byte(assertion), nil)
 	if err != nil || !verdict.Execute {
 		t.Fatalf("store approve: verdict=%+v err=%v", verdict, err)
 	}

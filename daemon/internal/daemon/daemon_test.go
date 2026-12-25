@@ -397,7 +397,7 @@ func TestConcurrentApprovalsExecuteOnce(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_, v, err := e.store.Approve(id, "alice", "device-alpha", en.id, []byte(`{"synthetic":true}`))
+			_, v, err := e.store.Approve(id, "alice", "device-alpha", en.id, []byte(`{"synthetic":true}`), nil)
 			if err == nil && v.Execute {
 				atomic.AddInt32(&executes, 1)
 			}
@@ -443,7 +443,7 @@ func TestExpiryAtDispatch(t *testing.T) {
 	sub := e.submit(t, []string{"/bin/echo", "must-not-run"})
 	assertion := e.assertion(t, sub.ID, en, "alice")
 	id, _ := hex.DecodeString(sub.ID)
-	_, verdict, err := e.store.Approve(id, "alice", e.device, en.id, []byte(assertion))
+	_, verdict, err := e.store.Approve(id, "alice", e.device, en.id, []byte(assertion), nil)
 	if err != nil || !verdict.Execute {
 		t.Fatalf("store approve: verdict=%+v err=%v", verdict, err)
 	}

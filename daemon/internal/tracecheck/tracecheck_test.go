@@ -3,6 +3,7 @@ package tracecheck
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -113,5 +114,36 @@ func TestRenderTLA(t *testing.T) {
 	}
 	if got := strings.Count(mod, "\\/ /\\ pos = "); got != len(states) {
 		t.Errorf("got %d Next branches, want %d", got, len(states))
+	}
+}
+
+// TestReplayCloneWarningIsNoOp pins the TSA-11 trace contract: a
+// clone_warning line is diagnostic evidence only.  It replays as no model
+// transition (the signature counter is outside the Quint model) and leaves
+// the modelled audit length alone, exactly like approve_rejected.
+func TestReplayCloneWarningIsNoOp(t *testing.T) {
+	base := scenarioEvents()
+	withWarning := make([]Event, 0, len(base)+1)
+	withWarning = append(withWarning, base[:4]...)
+	withWarning = append(withWarning, Event{
+		Seq: 100, Event: "clone_warning", Now: base[4].Now,
+		ID: base[4].ID, Cred: base[4].Cred, Identity: "alice", Device: "dev-a",
+	})
+	withWarning = append(withWarning, base[4:]...)
+
+	states, err := Replay(withWarning)
+	if err != nil {
+		t.Fatalf("replay with a clone_warning: %v", err)
+	}
+	plain, err := Replay(base)
+	if err != nil {
+		t.Fatalf("replay: %v", err)
+	}
+	if !reflect.DeepEqual(states[len(states)-1], plain[len(plain)-1]) {
+		t.Fatalf("clone_warning changed the model state:\n%+v\n%+v",
+			states[len(states)-1], plain[len(plain)-1])
+	}
+	if got := states[len(states)-1].AuditLen; got != 4 {
+		t.Fatalf("auditLen = %d, want 4 (a CloneWarning is not a modelled audit append)", got)
 	}
 }

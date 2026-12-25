@@ -744,11 +744,29 @@ func (s *Server) handleApprove(req Request) Response {
 	if snap.Status != core.Pending {
 		return errResponse("approval is %s", snap.Status)
 	}
-	cred, err := s.wa.FinishLogin(req.Identity, snap.Challenge, bytes.NewReader([]byte(req.Assertion)))
+	// TSA-11: one critical section per credential spans the verification, the
+	// clone-counter update and the consume, so two assertions for the same
+	// passkey can never interleave (a stale read could otherwise let a lower
+	// counter overwrite a higher one, or let a clone signal go unrecorded).
+	// The lock is keyed on the credential the assertion claims; a claim that
+	// validation rejects releases it without touching state.
+	claimed, err := AssertionCredentialID([]byte(req.Assertion))
 	if err != nil {
 		return errResponse("assertion rejected: %v", err)
 	}
-	_, verdict, err := s.store.Approve(id, req.Identity, req.Device, cred.ID, []byte(req.Assertion))
+	unlock := s.wa.LockCredential(claimed)
+	defer unlock()
+	cred, sc, err := s.wa.FinishLogin(req.Identity, snap.Challenge, bytes.NewReader([]byte(req.Assertion)))
+	if err != nil {
+		return errResponse("assertion rejected: %v", err)
+	}
+	// go-webauthn resolves the claimed id against the enrolled registry, so
+	// these are the same credential; the check pins that invariant to the
+	// lock key rather than to the library's current implementation.
+	if !bytes.Equal(claimed, cred.ID) {
+		return errResponse("assertion rejected: credential id mismatch")
+	}
+	_, verdict, err := s.store.Approve(id, req.Identity, req.Device, cred.ID, []byte(req.Assertion), &sc)
 	if err != nil {
 		return errResponse("%v", err)
 	}

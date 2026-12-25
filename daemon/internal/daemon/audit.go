@@ -49,6 +49,20 @@ type AuditEntry struct {
 	Statement *string `json:"statement"` // base64 statement bytes
 	Challenge *string `json:"challenge"` // hex SHA-256 challenge
 	Assertion *string `json:"assertion"` // raw WebAuthn assertion JSON
+
+	// TSA-11 clone-counter evidence.  SignCount is the counter the assertion's
+	// authenticator data presented, PrevSignCount the counter stored before it,
+	// SignCountChanged whether the stored counter advanced, and CloneWarning
+	// whether that assertion raised a CloneWarning (also appended as its own
+	// audit event).  A nil pointer means "not recorded" — the assertion never
+	// reached the counter policy (a synthetic or rejected-before-verification
+	// request).  All four are pointers with omitempty on purpose: entries
+	// written before TSA-11 must re-encode byte-identically, or re-hashing an
+	// existing log during `audit verify` would break the chain.
+	SignCount        *uint32 `json:"sign_count,omitempty"`
+	PrevSignCount    *uint32 `json:"prev_sign_count,omitempty"`
+	SignCountChanged *bool   `json:"sign_count_changed,omitempty"`
+	CloneWarning     *bool   `json:"clone_warning,omitempty"`
 }
 
 // canonical returns the bytes hashed for this entry: the entry with Hash
