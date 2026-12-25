@@ -212,6 +212,9 @@ func testConfig(socket string) Config {
 func newTestUI(t *testing.T, mutate func(*stubDaemon, *Config)) (*stubDaemon, *httptest.Server) {
 	t.Helper()
 	s := newStubDaemon(t)
+	// Normal route tests model the enrolled identity/device pair. Tests for
+	// empty or revoked registries replace this fixture explicitly.
+	s.setCreds([]protocol.CredentialInfo{{ID: "fixture-cred", BoundIdentity: "alice@example.com", BoundDevice: "stb-alice"}})
 	cfg := testConfig(s.ln.Addr().String())
 	if mutate != nil {
 		mutate(s, &cfg)

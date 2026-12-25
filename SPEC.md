@@ -530,7 +530,50 @@ challenge — the offline check from §3, runnable on the machine itself.
 
 ---
 
-## 9. Defaults
+## 9. Policy composition and credential lifecycle (TSA-05)
+
+Normal approval-page admission is conjunctive: every request must pass the
+configured `policy` (including `required_role`) and match a currently enrolled
+credential's exact `(bound_identity, bound_device)` pair. Enrollment never
+creates an exception to the configured policy. The UI reads the daemon's
+registry for every request as an optimization; the daemon repeats the configured
+identity-policy and credential-pair checks on `approve_begin`, `approve`, and
+`deny`. Denial requires the same identity/device pair as approval. There is no
+observer role in v1.
+
+Credential administration is root-only over the local control socket. The
+`cred_revoke` operation removes a credential by ID from the root-owned registry
+using a durable atomic file replacement. New assertions, pending ceremonies,
+and subsequent requests fail against the in-memory registry immediately after
+the operation; in-flight verification must re-check registry membership before
+state consumption. Revocation invalidates outstanding enrollment and bootstrap
+sessions. Re-enrollment uses the existing root enrollment ceremony and creates
+a new credential ID; rotation is revoke followed by re-enrollment. Revocation
+is audit logged without key material. The one-passkey-per-host scope is a
+policy preference; multiple credentials can currently be registered, so root
+must revoke the old credential during rotation.
+
+The daemon authenticates its socket caller with kernel peer credentials and
+requires the configured UI service UID for UI methods. The tailnet identity,
+capability, and stable device in those methods are supplied by the UI process;
+the daemon cannot independently call `WhoIs` in this split-process design. It
+therefore independently enforces policy fields derivable from the claimed
+identity and the registered credential's exact device binding, while the UI
+must independently normalize `WhoIs`, reject self/routed peers, and require the
+capability role. The audit labels UI-forwarded peer identity as a socket claim,
+not an independently verified daemon fact. A compromised UI can still lie
+about an uncredentialed tailnet peer's identity; preventing that requires a
+verifier channel from the daemon to Tailscale or a daemon-owned tailnet node.
+
+WebAuthn signature counters are clone-detection signals, not proof of physical
+device binding. Synced passkeys can legitimately report zero counters or share
+credentials across devices. This version relies on the explicit tailnet stable
+device binding captured at enrollment and checks it on each decision; it does
+not claim that zero counters establish hardware-backed, non-synced, or physical
+binding. Counter behavior is recorded and interpreted according to the
+WebAuthn library's verification rules.
+
+## 10. Defaults
 
 - No registered credentials → nothing can be approved; enrollment is console-only.
 - One passkey scope per host (`rp_id = <host>.<tailnet>.ts.net`).

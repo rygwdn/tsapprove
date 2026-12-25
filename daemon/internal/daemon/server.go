@@ -40,6 +40,20 @@ type Server struct {
 	wg     sync.WaitGroup
 	closed chan struct{}
 	once   sync.Once
+
+	// conns bounds concurrently served connections (TSA-06): a slot is
+	// taken on accept and released exactly once when the handler returns,
+	// on any path including panic.
+	conns chan struct{}
+	// live tracks the conns currently being served so Close can unblock
+	// every handler immediately instead of waiting out read/write
+	// deadlines. Guarded by mu.
+	mu   sync.Mutex
+	live map[*net.UnixConn]struct{}
+	// execSem bounds concurrently running commands; approvals TryAcquire it
+	// before consuming a record, so a full capacity rejects (never queues,
+	// never blocks shutdown).
+	execSem chan struct{}
 }
 
 type enrollSession struct {
@@ -78,11 +92,15 @@ func NewServer(cfg Config, store *Store, wa *WebAuthn, audit *Auditor, trace *Tr
 	if clock == nil {
 		clock = time.Now
 	}
+	cfg.applyBoundDefaults()
 	return &Server{
 		cfg: cfg, store: store, wa: wa, audit: audit, trace: trace, clock: clock,
 		peer:        peerCredentials,
 		enrollments: map[string]*enrollSession{},
 		closed:      make(chan struct{}),
+		conns:       make(chan struct{}, cfg.MaxConns),
+		live:        map[*net.UnixConn]struct{}{},
+		execSem:     make(chan struct{}, cfg.MaxConcurrentExec),
 	}
 }
 
@@ -145,8 +163,12 @@ func (s *Server) Listen() error {
 // Serve accepts connections until Close or the context is cancelled.
 // Cancellation closes the listener so Accept unblocks and the accept loop
 // exits; Close remains the owner of socket removal and the handler drain.
-// Without this, a cancelled context only stopped the sweep loop and the
-// accept loop ran forever, since Close is only reached after Serve returns.
+// Each accepted connection takes one of MaxConns slots; when the capacity
+// is exhausted the connection is rejected with an error frame and closed
+// immediately, so a dial flood can neither grow goroutines nor hold file
+// descriptors.  Transient accept failures (fd exhaustion, aborted
+// connections) back off and retry instead of spinning or killing the daemon;
+// only a closed listener ends Serve.
 func (s *Server) Serve(ctx context.Context) error {
 	if s.ln == nil {
 		if err := s.Listen(); err != nil {
@@ -166,6 +188,7 @@ func (s *Server) Serve(ctx context.Context) error {
 		case <-s.closed:
 		}
 	}()
+	backoff := 50 * time.Millisecond
 	for {
 		conn, err := s.ln.Accept()
 		if err != nil {
@@ -175,21 +198,75 @@ func (s *Server) Serve(ctx context.Context) error {
 			case <-ctx.Done():
 				return nil
 			default:
+			}
+			if errors.Is(err, net.ErrClosed) {
 				return err
 			}
+			// Transient accept error: never spin, never die.
+			select {
+			case <-s.closed:
+				return nil
+			case <-time.After(backoff):
+			}
+			if backoff < 2*time.Second {
+				backoff *= 2
+			}
+			continue
 		}
+		backoff = 50 * time.Millisecond
+		select {
+		case s.conns <- struct{}{}:
+		default:
+			s.rejectConn(conn)
+			continue
+		}
+		u := conn.(*net.UnixConn)
+		s.mu.Lock()
+		s.live[u] = struct{}{}
+		s.mu.Unlock()
 		s.wg.Add(1)
 		go func() {
 			defer s.wg.Done()
-			s.handleConn(conn.(*net.UnixConn))
+			// Release exactly once, on every exit path including panic.
+			defer func() { <-s.conns }()
+			defer func() {
+				s.mu.Lock()
+				delete(s.live, u)
+				s.mu.Unlock()
+			}()
+			defer func() {
+				if r := recover(); r != nil {
+					fmt.Fprintf(os.Stderr, "tsapproved: panic serving connection: %v\n", r)
+				}
+			}()
+			// Registered after Close snapshotted the live set: leave
+			// immediately so shutdown never waits on this handler.
+			select {
+			case <-s.closed:
+				return
+			default:
+			}
+			s.handleConn(u)
 		}()
 	}
 }
 
-// Close stops accepting, removes the socket, and waits for handlers and
-// in-flight executions.  A listener already closed by context cancellation
-// (Serve's shutdown path) is not an error: Close still owns socket removal
-// and the drain.
+// rejectConn refuses an over-capacity connection: one bounded write so a
+// well-behaved client sees why, then close. The write deadline keeps a
+// stalled reader from pinning the reject path.
+func (s *Server) rejectConn(conn net.Conn) {
+	_ = conn.SetWriteDeadline(time.Now().Add(time.Second))
+	_, _ = conn.Write([]byte(`{"ok":false,"error":"too many concurrent connections"}` + "\n"))
+	_ = conn.Close()
+}
+
+// Close stops accepting, closes every connection still being served (so no
+// handler waits out a read/write deadline), removes the socket, and waits
+// for handlers and in-flight executions.  A listener already closed by
+// context cancellation (Serve's shutdown path) is not an error: Close still
+// owns socket removal and the drain.  It returns promptly even with
+// connections held at the concurrency cap: nothing blocks on slots,
+// deadlines, or client behaviour.
 func (s *Server) Close() error {
 	var err error
 	s.once.Do(func() {
@@ -200,6 +277,11 @@ func (s *Server) Close() error {
 			}
 			_ = os.Remove(s.cfg.SocketPath)
 		}
+		s.mu.Lock()
+		for c := range s.live {
+			_ = c.Close()
+		}
+		s.mu.Unlock()
 		s.wg.Wait()
 	})
 	return err
@@ -221,6 +303,12 @@ func (s *Server) sweepLoop(ctx context.Context) {
 }
 
 // handleConn serves newline-delimited requests on one connection.
+//
+// Deadlines are per-operation and reset on every use (TSA-06): a read
+// deadline before each request line bounds idle clients, and a fresh write
+// deadline before each response bounds stalled readers — never one deadline
+// for the whole connection, which would let the second write on a long-lived
+// connection fail spuriously (or the first one block forever).
 func (s *Server) handleConn(conn *net.UnixConn) {
 	defer conn.Close()
 	pc, err := s.peer(conn)
@@ -230,13 +318,14 @@ func (s *Server) handleConn(conn *net.UnixConn) {
 	r := bufio.NewReaderSize(conn, 64<<10)
 	w := bufio.NewWriter(conn)
 	for {
-		_ = conn.SetReadDeadline(time.Now().Add(30 * time.Second))
+		_ = conn.SetReadDeadline(time.Now().Add(s.cfg.IdleTimeout))
 		line, err := readLine(r, s.cfg.MaxRequestBytes)
 		if errors.Is(err, io.EOF) {
 			return
 		}
 		if errors.Is(err, io.ErrShortBuffer) {
-			writeResponse(w, errResponse("request exceeds %d bytes", s.cfg.MaxRequestBytes))
+			_ = conn.SetWriteDeadline(time.Now().Add(s.cfg.WriteTimeout))
+			_ = writeResponse(w, errResponse("request exceeds %d bytes", s.cfg.MaxRequestBytes))
 			return
 		}
 		if err != nil {
@@ -248,6 +337,7 @@ func (s *Server) handleConn(conn *net.UnixConn) {
 			resp = errResponse("%v", derr)
 		} else if req.Method == MethodSubmitStream {
 			if !s.authorizePeer(pc, req.Method) {
+				_ = conn.SetWriteDeadline(time.Now().Add(s.cfg.WriteTimeout))
 				_ = writeResponse(w, errResponse("permission denied"))
 				return
 			}
@@ -255,6 +345,7 @@ func (s *Server) handleConn(conn *net.UnixConn) {
 			return
 		} else if req.Method == MethodWatch {
 			if !s.authorizePeer(pc, req.Method) {
+				_ = conn.SetWriteDeadline(time.Now().Add(s.cfg.WriteTimeout))
 				_ = writeResponse(w, errResponse("permission denied"))
 				return
 			}
@@ -263,6 +354,7 @@ func (s *Server) handleConn(conn *net.UnixConn) {
 		} else {
 			resp = s.safeHandle(pc, req)
 		}
+		_ = conn.SetWriteDeadline(time.Now().Add(s.cfg.WriteTimeout))
 		if err := writeResponse(w, resp); err != nil {
 			return
 		}
@@ -285,10 +377,13 @@ type connOutputSink struct {
 	initial chan queuedFrame
 	done    chan struct{}
 	once    sync.Once
+	// writeTimeout bounds every single frame write (reset per write, so a
+	// stalled reader fails the sink instead of pinning the handler).
+	writeTimeout time.Duration
 }
 
-func newConnOutputSink(conn *net.UnixConn, writer *bufio.Writer) *connOutputSink {
-	s := &connOutputSink{conn: conn, writer: writer, queue: make(chan queuedFrame, 32), initial: make(chan queuedFrame, 1), done: make(chan struct{})}
+func newConnOutputSink(conn *net.UnixConn, writer *bufio.Writer, writeTimeout time.Duration) *connOutputSink {
+	s := &connOutputSink{conn: conn, writer: writer, queue: make(chan queuedFrame, 32), initial: make(chan queuedFrame, 1), done: make(chan struct{}), writeTimeout: writeTimeout}
 	go s.run()
 	return s
 }
@@ -317,7 +412,7 @@ func (s *connOutputSink) run() {
 }
 
 func (s *connOutputSink) send(frame queuedFrame) bool {
-	_ = s.conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
+	_ = s.conn.SetWriteDeadline(time.Now().Add(s.writeTimeout))
 	err := writeResponse(s.writer, frame.response)
 	if frame.ack != nil {
 		frame.ack <- err
@@ -371,7 +466,7 @@ func (s *connOutputSink) write(resp Response) error {
 }
 
 func (s *Server) submitStreamConn(pc PeerCred, req Request, conn *net.UnixConn, w *bufio.Writer) {
-	sink := newConnOutputSink(conn, w)
+	sink := newConnOutputSink(conn, w, s.cfg.WriteTimeout)
 	resp := s.handleSubmitWithSink(pc, req, sink)
 	if !resp.OK {
 		_ = sink.writeInitial(resp)
@@ -384,6 +479,22 @@ func (s *Server) submitStreamConn(pc PeerCred, req Request, conn *net.UnixConn, 
 	if err := sink.writeInitial(resp); err != nil {
 		return
 	}
+	// A vanished client must release this handler promptly (TSA-06): drain
+	// whatever the socket yields, and treat EOF or any error as "peer gone".
+	// The per-request read deadline is cleared first: a streaming client is
+	// silent while it receives output, and an idle timeout must not be
+	// mistaken for a departed peer.
+	_ = conn.SetReadDeadline(time.Time{})
+	peerGone := make(chan struct{})
+	go func() {
+		buf := make([]byte, 512)
+		for {
+			if _, err := conn.Read(buf); err != nil {
+				close(peerGone)
+				return
+			}
+		}
+	}()
 	for {
 		snap, ok := s.store.Result(id, 0)
 		if !ok {
@@ -399,7 +510,12 @@ func (s *Server) submitStreamConn(pc PeerCred, req Request, conn *net.UnixConn, 
 			_ = sink.write(errResponse("no such approval"))
 			return
 		}
+		// Wait for the record to finish, for the client to go away, or for
+		// shutdown.  A departed client leaves the command running and its
+		// result in the audit log.
 		select {
+		case <-peerGone:
+			return
 		case <-done:
 		case <-s.closed:
 			// Shutdown must not hang on a stream whose outcome is still
@@ -440,11 +556,38 @@ func writeResponse(w *bufio.Writer, resp Response) error {
 	return w.Flush()
 }
 
+// watchConn streams change notifications until the client disconnects.
+// Subscriptions are bounded (MaxWatchers): at capacity the client gets an
+// error frame instead of an unbounded registration.
 func (s *Server) watchConn(conn *net.UnixConn, w *bufio.Writer) {
-	changes, unsubscribe := s.store.SubscribeChanges()
+	changes, unsubscribe, ok := s.store.SubscribeChanges()
+	if !ok {
+		_ = writeResponse(w, errResponse("too many watch subscriptions (limit %d)", s.cfg.MaxWatchers))
+		return
+	}
 	defer unsubscribe()
+	// Detect a vanished client (TSA-06): this loop only writes, so without
+	// a reader a closed connection would keep its subscription — and its
+	// and its server slot — until the next heartbeat. The reader exits on
+	// EOF, which closes peerGone and unwinds the subscription immediately.
+	// Its read deadline is cleared first: a healthy watcher is silent, and
+	// the idle deadline for request lines must not drop it.
+	_ = conn.SetReadDeadline(time.Time{})
+	peerGone := make(chan struct{})
+	go func() {
+		defer close(peerGone)
+		buf := make([]byte, 512)
+		for {
+			if _, err := conn.Read(buf); err != nil {
+				return
+			}
+		}
+	}()
 	write := func(changed bool) bool {
-		_ = conn.SetWriteDeadline(time.Now().Add(30 * time.Second))
+		// Reset the write deadline on every write: a stalled reader fails
+		// this connection instead of pinning it, and a healthy long-lived
+		// watch is never killed by an old deadline.
+		_ = conn.SetWriteDeadline(time.Now().Add(s.cfg.WriteTimeout))
 		return writeResponse(w, Response{OK: true, Changed: changed}) == nil
 	}
 	// Catch up immediately after every subscribe or reconnect. Consumers fetch
@@ -457,6 +600,8 @@ func (s *Server) watchConn(conn *net.UnixConn, w *bufio.Writer) {
 	for {
 		select {
 		case <-s.closed:
+			return
+		case <-peerGone:
 			return
 		case <-changes:
 			if !write(true) {
@@ -481,30 +626,34 @@ func (s *Server) safeHandle(pc PeerCred, req Request) (resp Response) {
 }
 
 // authorizePeer applies the socket's credential gates (SPEC.md §6, §7).  The
-// uid/gid come from the kernel, never from the request.
+// uid/gid come from the kernel, never from the request. Three classes, kept
+// deliberately distinct:
 //
-// cred_list is approver-gated, not root-only: it is the durable registry the
-// tailnet UI reads on every normal-route request to enforce the managed-mode
-// narrowing (see ui/app), and it carries no key material — only credential
-// IDs, the (identity, device) pairs they are bound to, labels and creation
-// times.  Root (the `tsapprove` CLI, `audit`, setup) keeps its access; this
-// only widens the reader set to the same local group that may already see
-// pending records and approve/deny over this socket.
+//   - requester methods (ping, submit, submit_stream, result) are open to
+//     every peer that reached the socket; a requester's authority over its
+//     own records is enforced per-record in handleResult (pc.UID), not here;
+//
+//   - UI methods (pending, approve_begin, approve, deny, bootstrap_claim,
+//     bootstrap_finish, cred_list, watch) are gated on the EXACT kernel uid
+//     the config names (daemon.ui_uid) — the one account provisioned to run
+//     the tailnet UI. Group membership (socket or approver gid) never grants
+//     them. Root is preserved so the local CLI (audit, setup) keeps working.
+//
+//   - management methods (enroll_begin, enroll_finish, bootstrap_begin) are
+//     root-only and console-only (SPEC.md §4): even the configured UI uid
+//     must not enroll credentials or open the bootstrap window. The console
+//     part is enforced by only exposing this over the local socket;
+//     bootstrap_begin additionally requires an empty, unsealed registry.
 func (s *Server) authorizePeer(pc PeerCred, method string) bool {
 	root := pc.UID == 0
-	approver := root || pc.InGroup(s.cfg.ApproverGID) || pc.InGroup(s.cfg.SocketGID)
 	switch method {
 	case MethodPing, MethodSubmit, MethodSubmitStream, MethodResult:
 		return true
 	case MethodPending, MethodApproveBegin, MethodApprove, MethodDeny,
 		MethodBootstrapClaim, MethodBootstrapFin, MethodCredList, MethodWatch:
-		return approver
+		return root || (s.cfg.UIUID != 0 && pc.UID == s.cfg.UIUID)
 	case MethodEnrollBegin, MethodEnrollFinish,
-		MethodBootstrapBegin:
-		// Enrollment and bootstrap are root-only and console-only (SPEC.md
-		// §4).  The console part is enforced by only exposing this over the
-		// local socket; bootstrap_begin additionally requires an empty,
-		// unsealed registry.
+		MethodBootstrapBegin, MethodCredRevoke:
 		return root
 	}
 	return false
@@ -538,6 +687,18 @@ func (s *Server) handle(pc PeerCred, req Request) Response {
 		return s.handleEnrollFinish(req)
 	case MethodCredList:
 		return Response{OK: true, Credentials: s.store.ListCredentials()}
+	case MethodCredRevoke:
+		if id, err := hex.DecodeString(req.ID); err != nil || len(id) == 0 || len(id) > 1024 {
+			return errResponse("credential id is malformed")
+		}
+		if err := s.store.RevokeCredential(req.ID); err != nil {
+			return errResponse("%v", err)
+		}
+		s.enrollMu.Lock()
+		s.enrollments = map[string]*enrollSession{}
+		s.bootstrap = nil
+		s.enrollMu.Unlock()
+		return Response{OK: true, CredID: req.ID, Status: "revoked"}
 	case MethodBootstrapBegin:
 		return s.handleBootstrapBegin()
 	case MethodBootstrapClaim:
@@ -663,11 +824,16 @@ func (s *Server) checkPolicyIdentity(identity string) error {
 // Approval afterwards still requires an actual verified passkey assertion
 // (BeginLogin/FinishLogin, user verification required); this gate only
 // decides who may start the ceremony.
-func (s *Server) checkApprover(identity string) error {
-	if len(s.store.CredentialsFor(identity)) > 0 {
-		return nil
+func (s *Server) checkApprover(identity, device string) error {
+	if err := s.checkPolicyIdentity(identity); err != nil {
+		return err
 	}
-	return s.checkPolicyIdentity(identity)
+	for _, c := range s.store.ListCredentials() {
+		if c.BoundIdentity == identity && c.BoundDevice == device {
+			return nil
+		}
+	}
+	return errors.New("no enrolled credential for this identity and device")
 }
 
 // policyConfigured reports whether the config carries an explicit principal
@@ -699,7 +865,10 @@ func (s *Server) handleApproveBegin(req Request) Response {
 	if err := validateIdentity(req.Identity); err != nil {
 		return errResponse("%v", err)
 	}
-	if err := s.checkApprover(req.Identity); err != nil {
+	if err := validateDevice(req.Device); err != nil {
+		return errResponse("%v", err)
+	}
+	if err := s.checkApprover(req.Identity, req.Device); err != nil {
 		return errResponse("%v", err)
 	}
 	snap, ok := s.store.Result(id, 0)
@@ -734,7 +903,10 @@ func (s *Server) handleApprove(req Request) Response {
 	if err := validateBlob("assertion", req.Assertion); err != nil {
 		return errResponse("%v", err)
 	}
-	if err := s.checkApprover(req.Identity); err != nil {
+	if err := validateDevice(req.Device); err != nil {
+		return errResponse("%v", err)
+	}
+	if err := s.checkApprover(req.Identity, req.Device); err != nil {
 		return errResponse("%v", err)
 	}
 	snap, ok := s.store.Result(id, 0)
@@ -748,16 +920,35 @@ func (s *Server) handleApprove(req Request) Response {
 	if err != nil {
 		return errResponse("assertion rejected: %v", err)
 	}
+	// Bound concurrent executions (TSA-06): the capacity is taken before
+	// the record is consumed, so an approval is never accepted and then
+	// dropped for lack of a slot. A full capacity rejects outright — no
+	// queue, nothing that could block shutdown.
+	select {
+	case s.execSem <- struct{}{}:
+	default:
+		return errResponse("concurrent execution limit reached (%d commands running); retry once one finishes", s.cfg.MaxConcurrentExec)
+	}
 	_, verdict, err := s.store.Approve(id, req.Identity, req.Device, cred.ID, []byte(req.Assertion))
 	if err != nil {
+		<-s.execSem
 		return errResponse("%v", err)
 	}
 	if !verdict.Execute {
+		<-s.execSem
 		return Response{OK: false, Error: "approval rejected", Reason: verdict.Reason}
 	}
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
+		// Release the slot exactly once on every exit path, and survive a
+		// panicking command instead of taking the daemon down with it.
+		defer func() {
+			<-s.execSem
+			if r := recover(); r != nil {
+				fmt.Fprintf(os.Stderr, "tsapproved: panic executing approval: %v\n", r)
+			}
+		}()
 		s.execute(id)
 	}()
 	return Response{OK: true, ID: req.ID, Status: core.Consumed.String()}
@@ -819,7 +1010,10 @@ func (s *Server) handleDeny(req Request) Response {
 	if err := validateDevice(req.Device); err != nil {
 		return errResponse("%v", err)
 	}
-	if err := s.checkApprover(req.Identity); err != nil {
+	if err := validateDevice(req.Device); err != nil {
+		return errResponse("%v", err)
+	}
+	if err := s.checkApprover(req.Identity, req.Device); err != nil {
 		return errResponse("%v", err)
 	}
 	if _, err := s.store.Deny(id, req.Identity, req.Device); err != nil {

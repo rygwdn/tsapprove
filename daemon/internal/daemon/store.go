@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"sync"
 	"time"
 
@@ -54,6 +55,10 @@ type Pending struct {
 	Truncated bool
 	TimedOut  bool
 	RunError  string
+
+	// finished is the unix-nano time done was closed (0 = still running).
+	// Retention evicts finished records ResultTTL after this instant.
+	finished int64
 
 	done chan struct{}
 	sink OutputSink
@@ -118,6 +123,7 @@ func NewStore(cfg Config, audit *Auditor, trace *Trace, clock func() time.Time, 
 	if runner == nil {
 		runner = ExecRunner{}
 	}
+	cfg.applyBoundDefaults()
 	s := &Store{
 		cfg: cfg, audit: audit, trace: trace, clock: clock, runner: runner,
 		records: map[string]*Pending{}, creds: map[string]Credential{}, watchers: map[chan struct{}]struct{}{},
@@ -133,9 +139,16 @@ func NewStore(cfg Config, audit *Auditor, trace *Trace, clock func() time.Time, 
 // SubscribeChanges returns a coalescing blocking watch channel and an
 // idempotent unsubscribe function. Each listener gets its own channel, so one
 // browser or push worker cannot consume another listener's invalidation.
-func (s *Store) SubscribeChanges() (<-chan struct{}, func()) {
+// The bool is false when the store is at its watcher bound (MaxWatchers):
+// the caller must reject the subscription instead of taking unbounded
+// memory for it.
+func (s *Store) SubscribeChanges() (<-chan struct{}, func(), bool) {
 	ch := make(chan struct{}, 1)
 	s.mu.Lock()
+	if len(s.watchers) >= s.cfg.MaxWatchers {
+		s.mu.Unlock()
+		return nil, func() {}, false
+	}
 	s.watchers[ch] = struct{}{}
 	s.mu.Unlock()
 	var once sync.Once
@@ -147,7 +160,7 @@ func (s *Store) SubscribeChanges() (<-chan struct{}, func()) {
 			s.mu.Unlock()
 		})
 	}
-	return ch, cancel
+	return ch, cancel, true
 }
 
 func (s *Store) signalChangeLocked() {
@@ -354,6 +367,33 @@ func (s *Store) BootstrapComplete(c Credential) error {
 	return nil
 }
 
+// RevokeCredential removes a credential from the authoritative registry in one
+// durable atomic replacement. A successful return means subsequent daemon
+// operations cannot use it, including assertions already in flight.
+func (s *Store) RevokeCredential(idHex string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	id, err := hex.DecodeString(idHex)
+	if err != nil || len(id) == 0 {
+		return errors.New("credential id is malformed")
+	}
+	key := hex.EncodeToString(id)
+	c, ok := s.creds[key]
+	if !ok {
+		return errors.New("credential is not registered")
+	}
+	delete(s.creds, key)
+	if err := s.persistCredentialsLocked(); err != nil {
+		s.creds[key] = c
+		return err
+	}
+	if err := s.auditAppend(AuditEntry{Event: "revoke", CredID: strPtr(key), Identity: strPtr(c.BoundIdentity), Device: strPtr(c.BoundDevice), Decision: "revoked"}); err != nil {
+		return fmt.Errorf("credential revoked but audit append failed: %w", err)
+	}
+	s.signalChangeLocked()
+	return nil
+}
+
 // UpdateCredentialSignCount stores the authenticator's new signature counter
 // after a successful assertion (clone detection is go-webauthn's boundary).
 func (s *Store) UpdateCredentialSignCount(id []byte, count uint32) error {
@@ -417,6 +457,21 @@ func (s *Store) Submit(argv [][]byte, cwd, reason string, requesterUID uint32) (
 
 // SubmitStreaming attaches the connection-owned sink before the pending record
 // is made visible to approvers.
+//
+// Admission is bounded on three axes (TSA-06), all checked under the lock
+// after expiry and retention have run:
+//
+//   - the global table (MaxPending) — unchanged from SPEC.md §9;
+//   - the requester's own share (MaxPendingPerUID) — one uid can never take
+//     more than its slice, however fast it submits;
+//   - the reserved human capacity (PendingReserve) — the last PendingReserve
+//     slots only go to a requester that holds NO pending record, so an
+//     existing flood can never consume the final free slots and a person
+//     submitting their first request still gets in.
+//
+// Rejections are deliberate: they return an error without touching the audit
+// log, so a flooding client cannot use the rejection path to fill the audit
+// quota.
 func (s *Store) SubmitStreaming(argv [][]byte, cwd, reason string, requesterUID uint32, sink OutputSink) (Snapshot, error) {
 	// Sampled under the mutex like Approve's decision time: the issued
 	// statement's timestamps must match the sweep the same call performs.
@@ -424,15 +479,29 @@ func (s *Store) SubmitStreaming(argv [][]byte, cwd, reason string, requesterUID 
 	defer s.mu.Unlock()
 	now := s.clock()
 	s.expireLocked(now)
+	s.trimLocked(now, s.cfg.MaxRecords-1)
 
-	pending := 0
+	pending, perUID := 0, 0
 	for _, p := range s.records {
-		if p.Status == core.Pending {
-			pending++
+		if p.Status != core.Pending {
+			continue
+		}
+		pending++
+		if p.RequesterUID == requesterUID {
+			perUID++
 		}
 	}
 	if pending >= s.cfg.MaxPending {
 		return Snapshot{}, errors.New("pending table is full")
+	}
+	if perUID >= s.cfg.MaxPendingPerUID {
+		return Snapshot{}, fmt.Errorf("requester limit reached: at most %d pending approvals per user", s.cfg.MaxPendingPerUID)
+	}
+	if s.cfg.PendingReserve > 0 && pending >= s.cfg.MaxPending-s.cfg.PendingReserve && perUID > 0 {
+		return Snapshot{}, fmt.Errorf("pending table is full: the last %d slots are reserved for first-time requesters", s.cfg.PendingReserve)
+	}
+	if len(s.records) >= s.cfg.MaxRecords {
+		return Snapshot{}, errors.New("record store is full (retention is behind; retry after the sweep)")
 	}
 
 	id := make([]byte, 16)
@@ -591,7 +660,7 @@ func (s *Store) Deny(id []byte, identity, device string) (Snapshot, error) {
 		return p.snapshot(), err
 	}
 	p.Status = core.Denied
-	close(p.done)
+	finishLocked(p, s.clock())
 	s.traceEvent("deny", map[string]any{"id": key, "identity": identity})
 	s.signalChangeLocked()
 	return p.snapshot(), nil
@@ -649,20 +718,25 @@ func (s *Store) RecordExecution(id []byte, res ExecResult, runErr error) error {
 		Decision: decision, ExitCode: &code,
 	}); err != nil {
 		s.signalChangeLocked()
-		close(p.done)
+		finishLocked(p, s.clock())
 		return err
 	}
-	close(p.done)
+	finishLocked(p, s.clock())
 	s.traceEvent("execute", map[string]any{"id": key, "exit": code, "timed_out": res.TimedOut})
 	s.signalChangeLocked()
 	return nil
 }
 
-// ExpireSweep expires every pending record past its deadline.
+// ExpireSweep expires every pending record past its deadline, then runs the
+// bounded retention trim. It is the daemon's periodic maintenance tick
+// (server sweepLoop), deliberately the only scheduled memory reclaim: no
+// unbounded in-process history accumulates between ticks.
 func (s *Store) ExpireSweep() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.expireLocked(s.clock())
+	now := s.clock()
+	s.expireLocked(now)
+	s.trimLocked(now, s.cfg.MaxRecords)
 }
 
 func (s *Store) expireLocked(now time.Time) {
@@ -680,13 +754,84 @@ func (s *Store) expireLocked(now time.Time) {
 			fmt.Fprintf(os.Stderr, "tsapproved: audit expire %s: %v\n", key, err)
 		}
 		p.Status = core.Expired
-		close(p.done)
+		finishLocked(p, now)
 		s.traceEvent("expire", map[string]any{"id": key, "now": now.Unix()})
 		s.signalChangeLocked()
 	}
 }
 
+// finishLocked records the instant a record leaves the pending state: it
+// closes done (exactly once, idempotently) and stamps the retention clock
+// trimLocked evicts on. Callers hold s.mu.
+func finishLocked(p *Pending, now time.Time) {
+	select {
+	case <-p.done:
+		return // already finished
+	default:
+		p.finished = now.UnixNano()
+		close(p.done)
+	}
+}
+
+// trimLocked bounds memory: a finished record is evicted ResultTTL after it
+// completed, and the hard cap `max` evicts the oldest finished records
+// first.  Pending and still-executing records are never evicted — a record is
+// only removable once done is closed, so a running command can never lose its
+// result.  History beyond this lives in the durable audit log, not in RAM.
+//
+// Work is bounded by MaxRecords, so it is safe to run from the periodic
+// sweep and from submit without ever becoming unbounded maintenance.  The
+// sweep trims to MaxRecords; submit trims to MaxRecords-1 so the record it
+// is about to add keeps the store within the cap.
+func (s *Store) trimLocked(now time.Time, max int) {
+	if s.cfg.ResultTTL > 0 {
+		cutoff := now.Add(-s.cfg.ResultTTL).UnixNano()
+		for key, p := range s.records {
+			if p.Status == core.Pending || p.finished == 0 || p.finished > cutoff {
+				continue
+			}
+			delete(s.records, key)
+		}
+	}
+	if max <= 0 || len(s.records) <= max {
+		return
+	}
+	type cand struct {
+		key      string
+		finished int64
+	}
+	var done []cand
+	for key, p := range s.records {
+		if p.Status == core.Pending || p.finished == 0 {
+			continue
+		}
+		done = append(done, cand{key: key, finished: p.finished})
+	}
+	sort.Slice(done, func(i, j int) bool { return done[i].finished < done[j].finished })
+	overflow := len(s.records) - max
+	for _, c := range done {
+		if overflow <= 0 {
+			return
+		}
+		delete(s.records, c.key)
+		overflow--
+	}
+}
+
 // ---------------------------------------------------------------- queries
+
+// DoneCh returns the channel that is closed when the record leaves the
+// pending state (execute, deny or expire), letting a caller wait without
+// polling. The bool is false when no such record exists.
+func (s *Store) DoneCh(id []byte) (<-chan struct{}, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p, ok := s.records[hex.EncodeToString(id)]
+	if !ok {
+		return nil, false
+	}
+	return p.done, true
+}
 
 // Result returns a record, optionally waiting for it to finish.
 func (s *Store) Result(id []byte, wait time.Duration) (Snapshot, bool) {
@@ -710,12 +855,37 @@ func (s *Store) Result(id []byte, wait time.Duration) (Snapshot, bool) {
 	return p.snapshot(), true
 }
 
-// PendingList returns every record, newest state first.
+// PendingList returns every pending record plus the newest MaxHistory
+// finished records (TSA-06 history bound), ordered by id descending — the
+// historical order the UI already re-sorts per section. Older finished
+// records are evicted from memory by trimLocked and live only in the audit
+// log, so this query can never grow without bound.
 func (s *Store) PendingList() []Snapshot {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	out := make([]Snapshot, 0, len(s.records))
+	var live []*Pending
+	var finished []*Pending
 	for _, p := range s.records {
+		if p.Status == core.Pending {
+			live = append(live, p)
+		} else {
+			finished = append(finished, p)
+		}
+	}
+	sort.Slice(finished, func(i, j int) bool {
+		if finished[i].finished != finished[j].finished {
+			return finished[i].finished > finished[j].finished
+		}
+		return finished[i].CreatedAt > finished[j].CreatedAt
+	})
+	if len(finished) > s.cfg.MaxHistory {
+		finished = finished[:s.cfg.MaxHistory]
+	}
+	out := make([]Snapshot, 0, len(live)+len(finished))
+	for _, p := range live {
+		out = append(out, p.snapshot())
+	}
+	for _, p := range finished {
 		out = append(out, p.snapshot())
 	}
 	for i := 1; i < len(out); i++ {

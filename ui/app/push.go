@@ -127,6 +127,19 @@ func (p *pushStore) keys() (priv, pub string, err error) {
 	return p.st.VAPIDPrivate, p.st.VAPIDPublic, nil
 }
 
+// Bound registration (TSA-06): one flooded device or identity can never make
+// the store — and the notify fan-out — grow without limit. Replacing an
+// endpoint already registered never counts against the caps (it does not
+// grow the set); only genuinely new endpoints do. Legacy subscriptions
+// recorded before identities were stored count only against the global cap.
+const (
+	MaxPushSubs            = 64
+	MaxPushSubsPerIdentity = 8
+)
+
+// errPushLimit marks a cap rejection; the HTTP layer maps it to 429.
+var errPushLimit = errors.New("push subscription limit reached")
+
 func (p *pushStore) add(sub pushSubscription) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -137,6 +150,20 @@ func (p *pushStore) add(sub pushSubscription) error {
 		if p.st.Subs[i].Endpoint == sub.Endpoint {
 			p.st.Subs[i] = sub
 			return p.saveLocked()
+		}
+	}
+	if len(p.st.Subs) >= MaxPushSubs {
+		return errPushLimit
+	}
+	if sub.Identity != "" {
+		n := 0
+		for _, s := range p.st.Subs {
+			if s.Identity == sub.Identity {
+				n++
+			}
+		}
+		if n >= MaxPushSubsPerIdentity {
+			return errPushLimit
 		}
 	}
 	p.st.Subs = append(p.st.Subs, sub)
@@ -249,7 +276,29 @@ func (h *Handler) notifyOnce(ctx context.Context, seen map[string]bool) {
 		}
 		seen[r.ID] = true
 	}
+	// Bound the de-duplication set (TSA-06): once it grows past the cap,
+	// keep only ids the daemon still reports. Ids absent from the snapshot
+	// were evicted from the daemon's bounded history and can never reappear,
+	// so dropping them cannot cause a re-notification — while a long-lived
+	// UI process can no longer grow `seen` without limit.
+	if len(seen) > maxSeenIDs {
+		keep := make(map[string]bool, len(seen))
+		for _, r := range recs {
+			if seen[r.ID] {
+				keep[r.ID] = true
+			}
+		}
+		for id := range seen {
+			delete(seen, id)
+		}
+		for id := range keep {
+			seen[id] = true
+		}
+	}
 }
+
+// maxSeenIDs bounds NotifyLoop's de-duplication map between prunes.
+const maxSeenIDs = 1024
 
 func (h *Handler) sendPush(ctx context.Context, subs []pushSubscription, r protocol.PendingInfo) {
 	priv, pub, err := h.push.keys()
@@ -386,6 +435,10 @@ func (h *Handler) handlePushSubscribe(w http.ResponseWriter, r *http.Request) {
 	sub.Device = peer.StableID
 	sub.CreatedAt = time.Now().UTC().Format(time.RFC3339)
 	if err := h.push.add(sub); err != nil {
+		if errors.Is(err, errPushLimit) {
+			http.Error(w, "subscription limit reached", http.StatusTooManyRequests)
+			return
+		}
 		h.logf("push subscribe: %v", err)
 		http.Error(w, "could not store subscription", http.StatusInternalServerError)
 		return

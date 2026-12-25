@@ -67,6 +67,13 @@ func shortSocketDir(t *testing.T) string {
 
 func newTestEnv(t *testing.T, mutate func(*Config)) *testEnv {
 	t.Helper()
+	return newTestEnvRunner(t, mutate, ExecRunner{})
+}
+
+// newTestEnvRunner is newTestEnv with an injectable Runner, for tests that
+// need to hold a command in flight (concurrency-bound tests).
+func newTestEnvRunner(t *testing.T, mutate func(*Config), runner Runner) *testEnv {
+	t.Helper()
 	dir := t.TempDir()
 	cfg := DefaultConfig()
 	cfg.SocketPath = filepath.Join(shortSocketDir(t), "control.sock")
@@ -78,8 +85,20 @@ func newTestEnv(t *testing.T, mutate func(*Config)) *testEnv {
 	cfg.MaxOutputBytes = 1024
 	cfg.ExecTimeout = 5 * time.Second
 	cfg.SweepInterval = time.Hour
+	// The harness predates TSA-06: the single test uid owns the whole
+	// table here, so admission keeps its historical semantics. Bounds
+	// tests opt into tighter values through mutate.
+	cfg.PendingReserve = 0
+	cfg.MaxPendingPerUID = cfg.MaxPending
 	gid := uint32(os.Getgid())
 	cfg.SocketGID, cfg.ApproverGID = gid, gid
+	// The test process acts as the provisioned UI account: the exact kernel
+	// uid the config names. When run as root, root passes every gate anyway,
+	// so any nonzero uid keeps the config valid.
+	cfg.UIUID = uint32(os.Getuid())
+	if cfg.UIUID == 0 {
+		cfg.UIUID = 59999
+	}
 	cfg.RPID = "approve.example.ts.net"
 	cfg.Origin = "https://approve.example.ts.net"
 	cfg.Policy = core.Policy{RequiredRole: "approver", Identities: []string{"alice"}}
@@ -99,7 +118,7 @@ func newTestEnv(t *testing.T, mutate func(*Config)) *testEnv {
 	if err != nil {
 		t.Fatalf("trace: %v", err)
 	}
-	store, err := NewStore(cfg, audit, trace, clk.Now, ExecRunner{})
+	store, err := NewStore(cfg, audit, trace, clk.Now, runner)
 	if err != nil {
 		t.Fatalf("store: %v", err)
 	}
@@ -187,7 +206,7 @@ func (e *testEnv) submit(t *testing.T, argv []string) Response {
 // assertion produces a WebAuthn assertion for the pending record's challenge.
 func (e *testEnv) assertion(t *testing.T, id string, en enrolled, identity string) string {
 	t.Helper()
-	begin := e.srv.handle(userPeer(), Request{Method: MethodApproveBegin, ID: id, Identity: identity})
+	begin := e.srv.handle(userPeer(), Request{Method: MethodApproveBegin, ID: id, Identity: identity, Device: e.device})
 	if !begin.OK {
 		t.Fatalf("approve_begin: %s", begin.Error)
 	}
@@ -314,7 +333,7 @@ func TestSyntheticCeremonyOverSocket(t *testing.T) {
 		t.Fatalf("submit response is missing statement data: %+v", sub)
 	}
 
-	begin := c.call(t, Request{Method: MethodApproveBegin, ID: sub.ID, Identity: "alice"})
+	begin := c.call(t, Request{Method: MethodApproveBegin, ID: sub.ID, Identity: "alice", Device: e.device})
 	if !begin.OK {
 		t.Fatalf("approve_begin: %s", begin.Error)
 	}
@@ -353,6 +372,50 @@ func TestSyntheticCeremonyOverSocket(t *testing.T) {
 				t.Fatalf("approve audit identity_source = %q, want %q", entry.IdentitySource, IdentitySourceSocketClaim)
 			}
 		}
+	}
+}
+
+func TestRemovedIdentityAndOtherDeviceDeniedForBothDecisions(t *testing.T) {
+	e := newTestEnv(t, nil)
+	e.enroll(t, "alice")
+	sub := e.submit(t, []string{"/bin/echo", "pair"})
+	if !sub.OK {
+		t.Fatalf("submit: %s", sub.Error)
+	}
+	for _, method := range []string{MethodApproveBegin, MethodDeny} {
+		resp := e.srv.handle(userPeer(), Request{Method: method, ID: sub.ID, Identity: "alice", Device: "device-other"})
+		if resp.OK {
+			t.Fatalf("%s admitted another device", method)
+		}
+	}
+	e.srv.cfg.Policy.Identities = []string{"someone-else"}
+	for _, method := range []string{MethodApproveBegin, MethodDeny} {
+		resp := e.srv.handle(userPeer(), Request{Method: method, ID: sub.ID, Identity: "alice", Device: e.device})
+		if resp.OK {
+			t.Fatalf("%s admitted an identity removed from policy", method)
+		}
+	}
+}
+
+func TestCredentialRevocationIsAtomicAndImmediate(t *testing.T) {
+	e := newTestEnv(t, nil)
+	en := e.enroll(t, "alice")
+	idHex := hex.EncodeToString(en.id)
+	if err := e.store.RevokeCredential(idHex); err != nil {
+		t.Fatalf("revoke: %v", err)
+	}
+	if _, ok := e.store.CredentialByID(en.id); ok {
+		t.Fatal("revoked credential remains in memory")
+	}
+	reopened, err := NewStore(e.cfg, e.audit, e.trace, e.clock.Now, ExecRunner{})
+	if err != nil {
+		t.Fatalf("reload registry: %v", err)
+	}
+	if _, ok := reopened.CredentialByID(en.id); ok {
+		t.Fatal("revoked credential remains on disk")
+	}
+	if got := e.srv.handle(rootPeer(), Request{Method: MethodCredRevoke, ID: idHex}); got.OK {
+		t.Fatal("second revoke unexpectedly succeeded")
 	}
 }
 
@@ -529,9 +592,15 @@ func TestDeny(t *testing.T) {
 
 func TestStoreBroadcastsApprovalChangesToEveryWatcher(t *testing.T) {
 	e := newTestEnv(t, nil)
-	first, cancelFirst := e.store.SubscribeChanges()
+	first, cancelFirst, ok := e.store.SubscribeChanges()
+	if !ok {
+		t.Fatal("first watch subscription refused")
+	}
 	defer cancelFirst()
-	second, cancelSecond := e.store.SubscribeChanges()
+	second, cancelSecond, ok := e.store.SubscribeChanges()
+	if !ok {
+		t.Fatal("second watch subscription refused")
+	}
 	defer cancelSecond()
 	if resp := e.submit(t, []string{"/bin/echo", "broadcast"}); !resp.OK {
 		t.Fatalf("submit: %s", resp.Error)
@@ -547,7 +616,10 @@ func TestStoreBroadcastsApprovalChangesToEveryWatcher(t *testing.T) {
 
 func TestStoreSignalsApprovalChanges(t *testing.T) {
 	e := newTestEnv(t, nil)
-	changes, unsubscribe := e.store.SubscribeChanges()
+	changes, unsubscribe, ok := e.store.SubscribeChanges()
+	if !ok {
+		t.Fatal("watch subscription refused")
+	}
 	defer unsubscribe()
 	select {
 	case <-changes:
@@ -564,37 +636,70 @@ func TestStoreSignalsApprovalChanges(t *testing.T) {
 	}
 }
 
+// uiMethods is the UI method class: everything the tailnet UI does over the
+// socket. All of it is gated on the exact configured kernel uid.
+var uiMethods = []string{
+	MethodPending, MethodApproveBegin, MethodApprove, MethodDeny,
+	MethodBootstrapClaim, MethodBootstrapFin, MethodCredList, MethodWatch,
+}
+
 func TestPeerAuthorization(t *testing.T) {
 	e := newTestEnv(t, nil)
 	gid := uint32(os.Getgid())
-	other := PeerCred{UID: 4242, GID: gid + 1, Groups: []uint32{gid + 1}}
-	approver := PeerCred{UID: 4242, GID: gid, Groups: []uint32{gid}}
-	root := PeerCred{UID: 0, GID: gid, Groups: []uint32{gid}}
-	cases := []struct {
-		pc     PeerCred
-		method string
-		want   bool
-	}{
-		{other, MethodSubmit, true},
-		{other, MethodResult, true},
-		{other, MethodPending, false},
-		{other, MethodWatch, false},
-		{approver, MethodPending, true},
-		{approver, MethodWatch, true},
-		{approver, MethodApprove, true},
-		{approver, MethodBootstrapClaim, true},
-		{approver, MethodBootstrapFin, true},
-		{approver, MethodEnrollBegin, false},
-		{approver, MethodBootstrapBegin, false},
-		{other, MethodApprove, false},
-		{other, MethodBootstrapClaim, false},
-		{root, MethodEnrollBegin, true},
-		{root, MethodBootstrapBegin, true},
-		{root, MethodApprove, true},
+	// ui: exactly the configured uid, with no group membership at all —
+	// the uid, never a group, is the authority.
+	ui := PeerCred{UID: e.cfg.UIUID, GID: gid + 9}
+	// member: a socket/approver group member that is not the UI account.
+	// Group membership must never reach the UI or admin classes.
+	memberUID := e.cfg.UIUID + 1
+	if memberUID == 0 {
+		memberUID = e.cfg.UIUID - 1
 	}
-	for _, c := range cases {
-		if got := e.srv.authorizePeer(c.pc, c.method); got != c.want {
-			t.Errorf("peer %+v method %s: got %v want %v", c.pc, c.method, got, c.want)
+	member := PeerCred{UID: memberUID, GID: gid, Groups: []uint32{gid}}
+	// stranger: neither the uid nor the groups.
+	strangerUID := uint32(4243)
+	if strangerUID == e.cfg.UIUID || strangerUID == memberUID {
+		strangerUID = 4244
+	}
+	stranger := PeerCred{UID: strangerUID, GID: gid + 1, Groups: []uint32{gid + 1}}
+	root := PeerCred{UID: 0, GID: gid, Groups: []uint32{gid}}
+
+	for _, m := range uiMethods {
+		if !e.srv.authorizePeer(ui, m) {
+			t.Errorf("exact-uid peer denied UI method %s", m)
+		}
+		if e.srv.authorizePeer(member, m) {
+			t.Errorf("group member authorized UI method %s (group membership must never grant it)", m)
+		}
+		if e.srv.authorizePeer(stranger, m) {
+			t.Errorf("stranger authorized UI method %s", m)
+		}
+		if !e.srv.authorizePeer(root, m) {
+			t.Errorf("root denied UI method %s", m)
+		}
+	}
+
+	// Requester class stays open to any peer that reached the socket;
+	// per-record ownership is enforced in handleResult, not here.
+	for _, m := range []string{MethodPing, MethodSubmit, MethodSubmitStream, MethodResult} {
+		for _, pc := range []PeerCred{ui, member, stranger, root} {
+			if !e.srv.authorizePeer(pc, m) {
+				t.Errorf("requester method %s denied to peer %+v", m, pc)
+			}
+		}
+	}
+
+	// Management class stays root-only, distinct from the UI class: even the
+	// exact configured UI uid must not enroll or open the bootstrap window.
+	for _, m := range []string{MethodEnrollBegin, MethodEnrollFinish, MethodBootstrapBegin} {
+		if e.srv.authorizePeer(ui, m) {
+			t.Errorf("UI uid authorized management method %s (root-only)", m)
+		}
+		if e.srv.authorizePeer(member, m) {
+			t.Errorf("group member authorized management method %s (root-only)", m)
+		}
+		if !e.srv.authorizePeer(root, m) {
+			t.Errorf("root denied management method %s", m)
 		}
 	}
 }
@@ -893,6 +998,7 @@ state_dir = "` + dir + `"
 host_stable_id = "` + host + `"
 ttl_seconds = 60
 socket_gid = 20
+ui_uid = 31
 
 [webauthn]
 rp_id = "approve.example.ts.net"
@@ -910,11 +1016,18 @@ tags = []
 	if err != nil {
 		t.Fatalf("LoadConfig: %v", err)
 	}
-	if cfg.TTL != time.Minute || cfg.SocketGID != 20 || len(cfg.Policy.Identities) != 2 {
+	if cfg.TTL != time.Minute || cfg.SocketGID != 20 || cfg.UIUID != 31 || len(cfg.Policy.Identities) != 2 {
 		t.Fatalf("unexpected config: %+v", cfg)
 	}
 	if !bytes.Equal(cfg.HostStableID, bytes.Repeat([]byte{0xab}, 32)) {
 		t.Fatalf("host id = %x", cfg.HostStableID)
+	}
+	oldConfig := strings.Replace(body, "ui_uid = 31\n", "", 1)
+	if err := os.WriteFile(path, []byte(oldConfig), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadConfig(path); err == nil || !strings.Contains(err.Error(), "daemon.ui_uid is required") {
+		t.Fatalf("config without UI authority did not fail closed: %v", err)
 	}
 	bad := strings.Replace(body, "ttl_seconds = 60", "ttl_seconds = 60\ntypo_key = 1", 1)
 	if err := os.WriteFile(path, []byte(bad), 0o600); err != nil {

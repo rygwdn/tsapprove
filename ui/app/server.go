@@ -49,6 +49,10 @@ type Handler struct {
 
 	tpl  *template.Template
 	push *pushStore
+	// sem bounds concurrently in-flight handlers (TSA-06): one slot per
+	// request, released exactly once when the handler returns — including
+	// on panic, where net/http's recovery still unwinds through it.
+	sem chan struct{}
 }
 
 // NewHandler builds the UI handler. selfID is this UI node's own StableID; it
@@ -73,7 +77,7 @@ func NewHandler(cfg Config, client *Client, whois WhoIsClient, selfID string, lo
 	if err != nil {
 		return nil, err
 	}
-	return &Handler{cfg: cfg, client: client, whois: whois, selfID: selfID, logf: logf, tpl: tpl, push: newPushStore(cfg.StateDir)}, nil
+	return &Handler{cfg: cfg, client: client, whois: whois, selfID: selfID, logf: logf, tpl: tpl, push: newPushStore(cfg.StateDir), sem: make(chan struct{}, cfg.MaxHandlers)}, nil
 }
 
 // Mux returns the fully wired HTTP handler: security headers on every
@@ -134,7 +138,26 @@ func (h *Handler) Mux() http.Handler {
 
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) { http.NotFound(w, r) })
 
-	return h.securityHeaders(h.identify(mux))
+	return h.securityHeaders(h.limitConc(h.identify(mux)))
+}
+
+// limitConc admits at most MaxHandlers requests at once; beyond that it
+// answers 503 immediately instead of queueing or spawning more work. The
+// slot is released by defer on every exit path, panic included, so the
+// capacity can never leak. Long-lived routes (the SSE /events stream) hold a
+// slot for their lifetime, which is exactly what keeps a slow or stalled
+// client from accumulating without bound.
+func (h *Handler) limitConc(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case h.sem <- struct{}{}:
+		default:
+			http.Error(w, "too many concurrent requests", http.StatusServiceUnavailable)
+			return
+		}
+		defer func() { <-h.sem }()
+		next.ServeHTTP(w, r)
+	})
 }
 
 // securityHeaders applies the response policy to every reply, including
@@ -248,27 +271,23 @@ func (h *Handler) gateNarrowed(next http.Handler) http.Handler {
 			deny("enrollment-unreadable")
 			return
 		}
-		if len(creds) == 0 {
-			// Fresh mode: the explicit policy decides (deny by default;
-			// an empty allowlist admits nobody).
-			admitted, reason := policy.Authorize(policy.Peer{
-				LoginName: id.LoginName,
-				StableID:  id.StableID,
-				Tags:      id.Tags,
-				Role:      id.Role,
-				IsSelf:    id.IsSelf,
-				IsRouted:  id.IsRouted,
-			}, h.cfg.Policy)
-			if !admitted {
-				deny(reason)
-				return
-			}
-			next.ServeHTTP(w, r)
+		admitted, reason := policy.Authorize(policy.Peer{
+			LoginName: id.LoginName,
+			StableID:  id.StableID,
+			Tags:      id.Tags,
+			Role:      id.Role,
+			IsSelf:    id.IsSelf,
+			IsRouted:  id.IsRouted,
+		}, h.cfg.Policy)
+		if !admitted {
+			deny(reason)
 			return
 		}
-		// Managed mode: narrowed to the durably enrolled.
-		if !identityEnrolled(creds, id.LoginName) {
-			deny("unenrolled")
+		// A configured policy and the enrolled identity/device pair are
+		// conjunctive. Registry state is fetched for every request so removal
+		// and revocation take effect on the next admission.
+		if !identityDeviceEnrolled(creds, id.LoginName, id.StableID) {
+			deny("unenrolled-device")
 			return
 		}
 		next.ServeHTTP(w, r)
@@ -281,6 +300,15 @@ func (h *Handler) gateNarrowed(next http.Handler) http.Handler {
 func identityEnrolled(creds []protocol.CredentialInfo, identity string) bool {
 	for _, c := range creds {
 		if c.BoundIdentity == identity {
+			return true
+		}
+	}
+	return false
+}
+
+func identityDeviceEnrolled(creds []protocol.CredentialInfo, identity, device string) bool {
+	for _, c := range creds {
+		if c.BoundIdentity == identity && c.BoundDevice == device {
 			return true
 		}
 	}

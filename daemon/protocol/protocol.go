@@ -29,6 +29,7 @@ const (
 	MethodEnrollBegin    = daemon.MethodEnrollBegin
 	MethodEnrollFinish   = daemon.MethodEnrollFinish
 	MethodCredList       = daemon.MethodCredList
+	MethodCredRevoke     = daemon.MethodCredRevoke
 	MethodWatch          = daemon.MethodWatch
 	MethodBootstrapBegin = daemon.MethodBootstrapBegin
 	MethodBootstrapClaim = daemon.MethodBootstrapClaim
