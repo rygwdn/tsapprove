@@ -14,6 +14,7 @@ type (
 	Request        = daemon.Request
 	Response       = daemon.Response
 	PendingInfo    = daemon.PendingInfo
+	ExecutableInfo = daemon.ExecutableInfo
 	DisplayEnv     = daemon.DisplayEnv
 	CredentialInfo = daemon.CredentialInfo
 )

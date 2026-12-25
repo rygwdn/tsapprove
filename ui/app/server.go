@@ -397,8 +397,18 @@ func (h *Handler) handleApprovalPage(w http.ResponseWriter, r *http.Request) {
 	data := approvalData{
 		ID: p.ID, Rendered: p.Rendered, Challenge: p.Challenge,
 		Hostname: h.cfg.FQDN, Requester: requesterName(p.RequesterUID),
-		Issued: formatMoment(p.IssuedAt, time.Now()),
+		Issued:  formatMoment(p.IssuedAt, time.Now()),
 		Expires: formatMoment(p.ExpiresAt, time.Now()),
+	}
+	if x := p.Executable; x != nil {
+		data.Executable = &executableView{
+			RequestedPath: x.RequestedPath,
+			ResolvedPath:  x.ResolvedPath,
+			Owner:         fmt.Sprintf("uid %d gid %d", x.UID, x.GID),
+			Mode:          fmt.Sprintf("%04o", x.Mode&0o7777),
+			RootOnly:      x.RootOnlyWritable,
+		}
+		data.ExecWarning = x.Warning
 	}
 	h.render(w, "approval.html", data)
 }
@@ -620,13 +630,25 @@ func writeJSON(w http.ResponseWriter, v any) {
 // approvalData is the page model. Structured fields come from the daemon's
 // decoded canonical statement; Rendered is retained only for legacy records.
 type approvalData struct {
-	ID        string
-	Rendered  string
-	Challenge string
-	Hostname  string
-	Requester string
-	Issued    momentData
-	Expires   momentData
+	ID          string
+	Rendered    string
+	Challenge   string
+	Hostname    string
+	Requester   string
+	Issued      momentData
+	Expires     momentData
+	Executable  *executableView
+	ExecWarning string
+}
+
+// executableView is the TSA-02 executable identity shown on the approval
+// page: the resolved file the operator is approving, its owner and mode.
+type executableView struct {
+	RequestedPath string
+	ResolvedPath  string
+	Owner         string
+	Mode          string
+	RootOnly      bool
 }
 
 type momentData struct {

@@ -11,6 +11,12 @@
 <body>
 <main>
   <h1>Root approval request</h1>
+  {{if .ExecWarning}}
+  <section class="exec-warning" role="alert" aria-label="Executable warning">
+    <h2>Warning: executable not writable by root only</h2>
+    <p>{{.ExecWarning}}</p>
+  </section>
+  {{end}}
   <section class="meta" aria-label="Request details">
     <p><span class="k">host</span> <strong>{{.Hostname}}</strong></p>
     <p><span class="k">requested by</span> {{.Requester}}</p>
@@ -18,6 +24,13 @@
     <p><span class="k">expires</span> <time datetime="{{.Expires.DateTime}}">{{.Expires.Relative}}</time> <span class="absolute">({{.Expires.Absolute}})</span></p>
     <p><span class="k">approval id</span> <code class="id">{{.ID}}</code></p>
     <p><span class="k">statement hash</span> <code class="hash">{{.Challenge}}</code></p>
+    {{with .Executable}}
+    <p><span class="k">executable</span> <code>{{.ResolvedPath}}</code></p>
+    {{if and .RequestedPath (ne .RequestedPath .ResolvedPath)}}
+    <p><span class="k">argv[0]</span> <code>{{.RequestedPath}}</code></p>
+    {{end}}
+    <p><span class="k">executable owner</span> {{.Owner}}, mode {{.Mode}}{{if .RootOnly}} (root only){{else}} <strong class="not-root-only">not root only</strong>{{end}}</p>
+    {{end}}
   </section>
 
   <section class="statement">

@@ -49,6 +49,9 @@ type Pending struct {
 	Status       core.Status
 	CreatedAt    int64
 
+	// Exec is the file identity of argv[0] captured at submission (TSA-02).
+	Exec ExecIdentity
+
 	ExitCode  *int
 	Stdout    []byte
 	Stderr    []byte
@@ -74,6 +77,7 @@ type Snapshot struct {
 	RequesterUID uint32
 	Status       core.Status
 	CreatedAt    int64
+	Exec         ExecIdentity
 	Argv         [][]byte
 	Cwd          string
 	Reason       string
@@ -91,6 +95,7 @@ func (p *Pending) snapshot() Snapshot {
 		ID: p.ID, Statement: p.Statement, Challenge: p.Challenge,
 		Rendered: p.Rendered, ExpiresAt: p.ExpiresAt, RequesterUID: p.RequesterUID,
 		Status: p.Status, CreatedAt: p.CreatedAt, Argv: p.Argv, Cwd: p.Cwd, Reason: p.Reason, Env: p.Env,
+		Exec:   p.Exec,
 		Stdout: p.Stdout, Stderr: p.Stderr,
 		Truncated: p.Truncated, TimedOut: p.TimedOut, RunError: p.RunError,
 	}
@@ -597,11 +602,19 @@ func (s *Store) SubmitStreaming(argv [][]byte, cwd, reason string, requesterUID 
 	if err != nil {
 		return Snapshot{}, err
 	}
+	// TSA-02: capture the executable's file identity now, so the approval
+	// page can warn about a non-root-writable executable and dispatch can
+	// refuse if the file changed after the operator approved it.
+	execID, err := InspectExecutable(string(argv[0]))
+	if err != nil {
+		return Snapshot{}, fmt.Errorf("executable: %v", err)
+	}
 	p := &Pending{
 		ID: id, Statement: core.Encode(stmt), Challenge: core.Challenge(stmt),
 		Rendered: core.Render(stmt), ExpiresAt: expires.Unix(),
 		RequesterUID: requesterUID, Argv: argv, Cwd: cwd, Reason: reason,
 		Env: BaseEnv, Status: core.Pending, CreatedAt: now.Unix(),
+		Exec: execID,
 		done: make(chan struct{}), sink: sink,
 	}
 	s.records[hex.EncodeToString(id)] = p
@@ -742,6 +755,36 @@ func (s *Store) Deny(id []byte, identity, device string) (Snapshot, error) {
 	s.traceEvent("deny", map[string]any{"id": key, "identity": identity})
 	s.signalChangeLocked()
 	return p.snapshot(), nil
+}
+
+// VerifyExecutable re-inspects the executable recorded at submission and
+// fails closed when it is no longer the same file (TSA-02): a replaced inode,
+// a retargeted symlink, a swapped directory, or an edited file all change the
+// captured identity.  Called immediately before dispatch; the approved
+// command never runs a file other than the one shown for approval.
+func (s *Store) VerifyExecutable(id []byte) error {
+	s.mu.Lock()
+	p := s.records[hex.EncodeToString(id)]
+	var want ExecIdentity
+	var path string
+	if p != nil {
+		want = p.Exec
+		if len(p.Argv) > 0 {
+			path = string(p.Argv[0])
+		}
+	}
+	s.mu.Unlock()
+	if p == nil {
+		return errors.New("no such record")
+	}
+	got, err := InspectExecutable(path)
+	if err != nil {
+		return fmt.Errorf("executable changed after approval: %v", err)
+	}
+	if !want.Same(got) {
+		return fmt.Errorf("executable changed after approval: approved %s, now %s", want.describe(), got.describe())
+	}
+	return nil
 }
 
 // DispatchAllowed checks the consumed approval deadline immediately before a

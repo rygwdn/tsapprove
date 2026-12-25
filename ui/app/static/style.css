@@ -58,4 +58,14 @@ form { margin: 0; }
 .env div { display: grid; grid-template-columns: minmax(7rem, 1fr) 2fr; gap: .6rem; padding: .25rem 0; }
 .env dt, .env dd { margin: 0; min-width: 0; }
 .reason { white-space: pre-wrap; overflow-wrap: anywhere; }
+.exec-warning {
+  background: #3a1d1a;
+  border: 2px solid var(--danger);
+  border-radius: 8px;
+  padding: 1rem;
+  margin: 1rem 0 1.25rem;
+}
+.exec-warning h2 { color: #ffb3aa; margin: 0 0 .4rem; font-size: 1.05rem; }
+.exec-warning p { margin: 0; }
+.not-root-only { color: #ff9d94; }
 .note { margin-top: 2.5rem; color: #9aa3ad; font-size: .85rem; }
