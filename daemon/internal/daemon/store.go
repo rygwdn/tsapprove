@@ -418,9 +418,11 @@ func (s *Store) Submit(argv [][]byte, cwd, reason string, requesterUID uint32) (
 // SubmitStreaming attaches the connection-owned sink before the pending record
 // is made visible to approvers.
 func (s *Store) SubmitStreaming(argv [][]byte, cwd, reason string, requesterUID uint32, sink OutputSink) (Snapshot, error) {
-	now := s.clock()
+	// Sampled under the mutex like Approve's decision time: the issued
+	// statement's timestamps must match the sweep the same call performs.
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	now := s.clock()
 	s.expireLocked(now)
 
 	pending := 0
@@ -508,9 +510,12 @@ func (s *Store) streamSink(id []byte) OutputSink {
 // device ID the approval is presented from (a UI claim); the kernel requires
 // the enrolled (identity, device) pair.
 func (s *Store) Approve(id []byte, identity, device string, credID, assertionJSON []byte) (Snapshot, core.Verdict, error) {
-	now := s.clock()
+	// The decision time is sampled under the mutex so the expiry sweep, the
+	// kernel decision and the audit entry all see the same instant even if
+	// the clock moves concurrently.
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	now := s.clock()
 	s.expireLocked(now)
 
 	key := hex.EncodeToString(id)
@@ -600,6 +605,20 @@ func (s *Store) DispatchAllowed(id []byte) bool {
 	defer s.mu.Unlock()
 	p := s.records[hex.EncodeToString(id)]
 	return p != nil && p.Status == core.Consumed && s.clock().Unix() <= p.ExpiresAt
+}
+
+// WaitDone returns the record's completion signal.  The channel closes once
+// the record has a final outcome: denied, expired, or an execution result
+// recorded by RecordExecution.  Approving (consuming) a record does not close
+// it — the execution result is still pending then.
+func (s *Store) WaitDone(id []byte) (<-chan struct{}, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p, ok := s.records[hex.EncodeToString(id)]
+	if !ok {
+		return nil, false
+	}
+	return p.done, true
 }
 
 // RecordExecution stores the command outcome and appends the exec audit entry.
