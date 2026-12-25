@@ -109,7 +109,7 @@ func runDaemon(st Streams, args []string) error {
 	if err != nil {
 		return err
 	}
-	audit, err := daemon.OpenAuditor(cfg.AuditPath)
+	audit, err := daemon.OpenAuditorQuota(cfg.AuditPath, cfg.AuditMaxBytes, cfg.AuditKeepFiles)
 	if err != nil {
 		return err
 	}

@@ -41,6 +41,12 @@ type Config struct {
 	// MaxBodyBytes caps request bodies (assertions) before they reach the
 	// daemon, which applies its own (smaller) bounds.
 	MaxBodyBytes int64
+
+	// MaxHandlers caps concurrently in-flight HTTP handlers (TSA-06):
+	// beyond it the server answers 503 without spawning more work, so a
+	// flood of long-lived requests (SSE, slow clients) cannot grow
+	// goroutines without bound.
+	MaxHandlers int
 }
 
 // Defaults for the security-critical knobs.
@@ -50,6 +56,7 @@ const (
 	DefaultTag          = "tag:tsapprove-web"
 	DefaultAddr         = ":443"
 	DefaultMaxBodyBytes = 1 << 17
+	DefaultMaxHandlers  = 64
 	DefaultDaemonSocket = "/run/tsapprove/control.sock"
 )
 
@@ -77,6 +84,9 @@ func (c *Config) setDefaults() {
 	}
 	if c.MaxBodyBytes == 0 {
 		c.MaxBodyBytes = DefaultMaxBodyBytes
+	}
+	if c.MaxHandlers == 0 {
+		c.MaxHandlers = DefaultMaxHandlers
 	}
 }
 
@@ -113,6 +123,9 @@ func (c *Config) Validate() error {
 	}
 	if c.MaxBodyBytes <= 0 || c.MaxBodyBytes > 1<<20 {
 		return errors.New("config: max body bytes must be between 1 and 1 MiB")
+	}
+	if c.MaxHandlers <= 0 || c.MaxHandlers > 4096 {
+		return errors.New("config: max handlers must be between 1 and 4096")
 	}
 	return nil
 }

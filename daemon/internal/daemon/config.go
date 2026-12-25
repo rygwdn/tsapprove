@@ -32,6 +32,42 @@ type Config struct {
 	ExecTimeout     time.Duration
 	SweepInterval   time.Duration
 
+	// --- TSA-06 admission and resource bounds (all validated in Validate;
+	// applyBoundDefaults fills them for configs built in code, e.g. tests).
+
+	// MaxPendingPerUID caps pending records per requester uid, so one
+	// flooding process can never take the whole table.
+	MaxPendingPerUID int
+	// PendingReserve is the number of global slots held back for requesters
+	// that currently hold no pending record: once the table reaches
+	// MaxPending-PendingReserve, only a fresh requester may take a slot.
+	PendingReserve int
+	// MaxConcurrentExec bounds commands running at once; approvals are
+	// refused (not queued) while the capacity is taken.
+	MaxConcurrentExec int
+	// MaxConns bounds concurrently served unix-socket connections.
+	MaxConns int
+	// MaxWatchers bounds live `watch` subscriptions.
+	MaxWatchers int
+	// IdleTimeout is the per-request read deadline on the unix socket: a
+	// silent client's handler exits within this.
+	IdleTimeout time.Duration
+	// WriteTimeout is the per-response write deadline, reset on every write
+	// (never once per connection): a stalled reader cannot pin a handler.
+	WriteTimeout time.Duration
+	// ResultTTL is how long a finished (non-pending) record stays readable
+	// after it completed. Must be >= ExecTimeout.
+	ResultTTL time.Duration
+	// MaxRecords is the hard cap on in-memory records (pending + finished).
+	MaxRecords int
+	// MaxHistory bounds how many finished records the pending/history query
+	// returns; older history lives only in the audit log.
+	MaxHistory int
+	// AuditMaxBytes rotates the audit log at this size (0 = never rotate).
+	AuditMaxBytes int64
+	// AuditKeepFiles is how many rotated audit files are retained.
+	AuditKeepFiles int
+
 	SocketGID   uint32 // group that owns the socket (root:tsapprove 0660)
 	ApproverGID uint32 // accepted for compatibility; grants nothing — UI methods are gated on UIUID, never a group
 	UIUID       uint32 // exact kernel-authenticated UI service uid; zero is invalid
@@ -43,16 +79,76 @@ type Config struct {
 	Policy core.Policy
 }
 
-// DefaultConfig fills the non-security-critical defaults of SPEC.md §9.
+// DefaultConfig fills the non-security-critical defaults of SPEC.md §9 and
+// the TSA-06 defensive bounds.
 func DefaultConfig() Config {
 	return Config{
-		TTL:             300 * time.Second,
-		MaxPending:      32,
-		MaxRequestBytes: 1 << 20,
-		MaxOutputBytes:  64 << 10,
-		ExecTimeout:     300 * time.Second,
-		SweepInterval:   time.Second,
-		RPDisplayName:   "tsapprove",
+		TTL:              300 * time.Second,
+		MaxPending:       32,
+		MaxRequestBytes:  1 << 20,
+		MaxOutputBytes:   64 << 10,
+		ExecTimeout:      300 * time.Second,
+		SweepInterval:    time.Second,
+		MaxPendingPerUID: 8,
+		PendingReserve:   4,
+		MaxConcurrentExec: 4,
+		MaxConns:         64,
+		MaxWatchers:      32,
+		IdleTimeout:      30 * time.Second,
+		WriteTimeout:     10 * time.Second,
+		ResultTTL:        600 * time.Second,
+		MaxRecords:       256,
+		MaxHistory:       64,
+		AuditMaxBytes:    64 << 20,
+		AuditKeepFiles:   4,
+		RPDisplayName:    "tsapprove",
+	}
+}
+
+// boundDefaults is the fallback used by applyBoundDefaults for a Config built
+// in code (tests, embedders) that never went through LoadConfig.
+func boundDefaults() Config { return DefaultConfig() }
+
+// applyBoundDefaults fills any TSA-06 bound left at its zero value on a
+// code-built Config, so a raw struct literal cannot accidentally disable the
+// bounds (LoadConfig paths are covered by DefaultConfig + Validate instead).
+func (c *Config) applyBoundDefaults() {
+	d := boundDefaults()
+	if c.MaxPendingPerUID <= 0 {
+		c.MaxPendingPerUID = d.MaxPendingPerUID
+	}
+	if c.PendingReserve < 0 {
+		c.PendingReserve = d.PendingReserve
+	}
+	if c.MaxConcurrentExec <= 0 {
+		c.MaxConcurrentExec = d.MaxConcurrentExec
+	}
+	if c.MaxConns <= 0 {
+		c.MaxConns = d.MaxConns
+	}
+	if c.MaxWatchers <= 0 {
+		c.MaxWatchers = d.MaxWatchers
+	}
+	if c.IdleTimeout <= 0 {
+		c.IdleTimeout = d.IdleTimeout
+	}
+	if c.WriteTimeout <= 0 {
+		c.WriteTimeout = d.WriteTimeout
+	}
+	if c.ResultTTL <= 0 {
+		c.ResultTTL = d.ResultTTL
+	}
+	if c.MaxRecords <= 0 {
+		c.MaxRecords = d.MaxRecords
+	}
+	if c.MaxHistory <= 0 {
+		c.MaxHistory = d.MaxHistory
+	}
+	if c.AuditMaxBytes < 0 {
+		c.AuditMaxBytes = d.AuditMaxBytes
+	}
+	if c.AuditKeepFiles <= 0 {
+		c.AuditKeepFiles = d.AuditKeepFiles
 	}
 }
 
@@ -163,10 +259,27 @@ func LoadConfig(path string) (Config, error) {
 		{"daemon.max_pending", &cfg.MaxPending},
 		{"daemon.max_request_bytes", &cfg.MaxRequestBytes},
 		{"daemon.max_output_bytes", &cfg.MaxOutputBytes},
+		{"daemon.max_pending_per_uid", &cfg.MaxPendingPerUID},
+		{"daemon.pending_reserve", &cfg.PendingReserve},
+		{"daemon.max_concurrent_exec", &cfg.MaxConcurrentExec},
+		{"daemon.max_conns", &cfg.MaxConns},
+		{"daemon.max_watchers", &cfg.MaxWatchers},
+		{"daemon.max_records", &cfg.MaxRecords},
+		{"daemon.max_history", &cfg.MaxHistory},
+		{"daemon.audit_keep_files", &cfg.AuditKeepFiles},
 	} {
 		if err := integer(f.key, f.dst); err != nil {
 			return cfg, err
 		}
+	}
+	// The audit quota is byte-sized, so it gets its own int64 reader.
+	if v, ok := kv["daemon.audit_max_bytes"]; ok {
+		n, ok := v.(int64)
+		if !ok || n <= 0 {
+			return cfg, errors.New("config: daemon.audit_max_bytes must be a positive integer of bytes")
+		}
+		cfg.AuditMaxBytes = n
+		delete(kv, "daemon.audit_max_bytes")
 	}
 	for _, f := range []struct {
 		key string
@@ -187,6 +300,9 @@ func LoadConfig(path string) (Config, error) {
 		{"daemon.ttl_seconds", &cfg.TTL},
 		{"daemon.exec_timeout_seconds", &cfg.ExecTimeout},
 		{"daemon.sweep_interval_seconds", &cfg.SweepInterval},
+		{"daemon.idle_timeout_seconds", &cfg.IdleTimeout},
+		{"daemon.write_timeout_seconds", &cfg.WriteTimeout},
+		{"daemon.result_ttl_seconds", &cfg.ResultTTL},
 	} {
 		if err := seconds(f.key, f.dst); err != nil {
 			return cfg, err
@@ -278,6 +394,40 @@ func (c Config) Validate() error {
 	}
 	if c.MaxPending <= 0 || c.MaxRequestBytes < 1024 || c.MaxOutputBytes <= 0 {
 		return errors.New("config: limits must be positive")
+	}
+	// TSA-06 bounds: each must be a coherent, positive capacity.
+	if c.MaxPendingPerUID <= 0 || c.MaxPendingPerUID > c.MaxPending {
+		return errors.New("config: daemon.max_pending_per_uid must be in [1, max_pending]")
+	}
+	if c.PendingReserve < 0 || c.PendingReserve >= c.MaxPending {
+		return errors.New("config: daemon.pending_reserve must be in [0, max_pending)")
+	}
+	if c.MaxConcurrentExec <= 0 {
+		return errors.New("config: daemon.max_concurrent_exec must be positive")
+	}
+	if c.MaxConns <= 0 || c.MaxWatchers <= 0 {
+		return errors.New("config: daemon.max_conns and daemon.max_watchers must be positive")
+	}
+	if c.IdleTimeout <= 0 || c.WriteTimeout <= 0 {
+		return errors.New("config: daemon idle/write timeouts must be positive")
+	}
+	if c.ResultTTL < c.ExecTimeout {
+		return errors.New("config: daemon.result_ttl_seconds must be at least exec_timeout_seconds (a result must outlive its execution)")
+	}
+	if c.MaxRecords < c.MaxPending {
+		return errors.New("config: daemon.max_records must be at least max_pending")
+	}
+	if c.MaxHistory <= 0 {
+		return errors.New("config: daemon.max_history must be positive")
+	}
+	if c.AuditMaxBytes < 0 || c.AuditMaxBytes > 1<<40 {
+		return errors.New("config: daemon.audit_max_bytes must be between 0 (never rotate) and 1 TiB")
+	}
+	if c.AuditMaxBytes > 0 && c.AuditMaxBytes < 4096 {
+		return errors.New("config: daemon.audit_max_bytes must be 0 (never rotate) or at least 4096")
+	}
+	if c.AuditKeepFiles < 1 {
+		return errors.New("config: daemon.audit_keep_files must be at least 1")
 	}
 	return nil
 }

@@ -67,6 +67,13 @@ func shortSocketDir(t *testing.T) string {
 
 func newTestEnv(t *testing.T, mutate func(*Config)) *testEnv {
 	t.Helper()
+	return newTestEnvRunner(t, mutate, ExecRunner{})
+}
+
+// newTestEnvRunner is newTestEnv with an injectable Runner, for tests that
+// need to hold a command in flight (concurrency-bound tests).
+func newTestEnvRunner(t *testing.T, mutate func(*Config), runner Runner) *testEnv {
+	t.Helper()
 	dir := t.TempDir()
 	cfg := DefaultConfig()
 	cfg.SocketPath = filepath.Join(shortSocketDir(t), "control.sock")
@@ -78,6 +85,11 @@ func newTestEnv(t *testing.T, mutate func(*Config)) *testEnv {
 	cfg.MaxOutputBytes = 1024
 	cfg.ExecTimeout = 5 * time.Second
 	cfg.SweepInterval = time.Hour
+	// The harness predates TSA-06: the single test uid owns the whole
+	// table here, so admission keeps its historical semantics. Bounds
+	// tests opt into tighter values through mutate.
+	cfg.PendingReserve = 0
+	cfg.MaxPendingPerUID = cfg.MaxPending
 	gid := uint32(os.Getgid())
 	cfg.SocketGID, cfg.ApproverGID = gid, gid
 	// The test process acts as the provisioned UI account: the exact kernel
@@ -106,7 +118,7 @@ func newTestEnv(t *testing.T, mutate func(*Config)) *testEnv {
 	if err != nil {
 		t.Fatalf("trace: %v", err)
 	}
-	store, err := NewStore(cfg, audit, trace, clk.Now, ExecRunner{})
+	store, err := NewStore(cfg, audit, trace, clk.Now, runner)
 	if err != nil {
 		t.Fatalf("store: %v", err)
 	}
@@ -461,9 +473,15 @@ func TestDeny(t *testing.T) {
 
 func TestStoreBroadcastsApprovalChangesToEveryWatcher(t *testing.T) {
 	e := newTestEnv(t, nil)
-	first, cancelFirst := e.store.SubscribeChanges()
+	first, cancelFirst, ok := e.store.SubscribeChanges()
+	if !ok {
+		t.Fatal("first watch subscription refused")
+	}
 	defer cancelFirst()
-	second, cancelSecond := e.store.SubscribeChanges()
+	second, cancelSecond, ok := e.store.SubscribeChanges()
+	if !ok {
+		t.Fatal("second watch subscription refused")
+	}
 	defer cancelSecond()
 	if resp := e.submit(t, []string{"/bin/echo", "broadcast"}); !resp.OK {
 		t.Fatalf("submit: %s", resp.Error)
@@ -479,7 +497,10 @@ func TestStoreBroadcastsApprovalChangesToEveryWatcher(t *testing.T) {
 
 func TestStoreSignalsApprovalChanges(t *testing.T) {
 	e := newTestEnv(t, nil)
-	changes, unsubscribe := e.store.SubscribeChanges()
+	changes, unsubscribe, ok := e.store.SubscribeChanges()
+	if !ok {
+		t.Fatal("watch subscription refused")
+	}
 	defer unsubscribe()
 	select {
 	case <-changes:
