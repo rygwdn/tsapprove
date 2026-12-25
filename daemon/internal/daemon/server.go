@@ -781,6 +781,17 @@ func (s *Server) handlePending() Response {
 			ExpiresAt: p.ExpiresAt, RequesterUID: p.RequesterUID, Status: p.Status.String(),
 			CreatedAt: p.CreatedAt, ExitCode: p.ExitCode,
 		}
+		if p.Exec.ResolvedPath != "" {
+			info.Executable = &ExecutableInfo{
+				RequestedPath:    p.Exec.RequestedPath,
+				ResolvedPath:     p.Exec.ResolvedPath,
+				UID:              p.Exec.UID,
+				GID:              p.Exec.GID,
+				Mode:             p.Exec.Mode,
+				RootOnlyWritable: p.Exec.RootOnlyWritable,
+				Warning:          p.Exec.Warning(),
+			}
+		}
 		if display, ok := core.DecodeDisplayData(p.Statement); ok {
 			info.IssuedAt = display.IssuedAt
 			info.ExpiresAt = display.ExpiresAt
@@ -1001,6 +1012,15 @@ func (s *Server) execute(id []byte) {
 	if !s.store.DispatchAllowed(id) {
 		if err := s.store.RecordExecution(id, ExecResult{ExitCode: -1}, errors.New("approval expired before command dispatch")); err != nil {
 			fmt.Fprintf(os.Stderr, "tsapproved: record expired dispatch %x: %v\n", id, err)
+		}
+		return
+	}
+	// TSA-02: the operator approved the executable file that was captured at
+	// submission; if it is no longer that file (swapped inode, retargeted
+	// symlink, edited content) refuse to run it and record the refusal.
+	if err := s.store.VerifyExecutable(id); err != nil {
+		if rerr := s.store.RecordExecution(id, ExecResult{ExitCode: -1}, err); rerr != nil {
+			fmt.Fprintf(os.Stderr, "tsapproved: record refused execution %x: %v\n", id, rerr)
 		}
 		return
 	}

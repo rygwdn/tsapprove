@@ -120,6 +120,23 @@ type PendingInfo struct {
 	Status       string       `json:"status"`
 	CreatedAt    int64        `json:"created_at,omitempty"`
 	ExitCode     *int         `json:"exit_code,omitempty"`
+	// Executable is the file identity of argv[0] captured at submission
+	// (TSA-02).  The acceptance UI warns when it is not root-only writable.
+	Executable *ExecutableInfo `json:"executable,omitempty"`
+}
+
+// ExecutableInfo is the file identity of a pending command's executable
+// (TSA-02), as the daemon captured it at submission.
+type ExecutableInfo struct {
+	RequestedPath    string `json:"requested_path"`
+	ResolvedPath     string `json:"resolved_path"`
+	UID              uint32 `json:"uid"`
+	GID              uint32 `json:"gid"`
+	Mode             uint32 `json:"mode"`
+	RootOnlyWritable bool   `json:"root_only_writable"`
+	// Warning is non-empty when the executable (or a directory on its path)
+	// can be written by a non-root user.
+	Warning string `json:"warning,omitempty"`
 }
 
 type DisplayEnv struct {
@@ -257,6 +274,9 @@ func argvBytes(argv []string) ([][]byte, error) {
 	for i, a := range argv {
 		if a == "" {
 			return nil, fmt.Errorf("argv[%d] is empty", i)
+		}
+		if i == 0 && !filepath.IsAbs(a) {
+			return nil, fmt.Errorf("argv[0] must be an absolute path, got %q", a)
 		}
 		if len(a) > MaxArgLen {
 			return nil, fmt.Errorf("argv[%d] is longer than %d bytes", i, MaxArgLen)
