@@ -79,6 +79,11 @@ func (f *fakeCheckOps) OwnPath(string, uint32, uint32) error {
 	return errors.New("no system changes in a check")
 }
 
+func (f *fakeCheckOps) LegacyRootOwned(string) ([]string, error) {
+	f.record("MUTATE:LegacyRootOwned")
+	return nil, errors.New("no system changes in a check")
+}
+
 func (f *fakeCheckOps) RegisterService(goos, label, path string) error {
 	f.record("MUTATE:RegisterService:" + label)
 	return errors.New("no system changes in a check")
@@ -326,7 +331,7 @@ func TestSetupDryRunReports(t *testing.T) {
 		"exists (uid 301)",          // UI account looked up
 		"a real run would write it", // missing config
 		"loaded",                    // daemon service reported running
-		"approver@example.org",          // explicit identities echoed
+		"approver@example.org",      // explicit identities echoed
 		"prefix staging into",       // mode line
 		"check complete",            // summary
 	} {
@@ -372,7 +377,7 @@ func TestSetupDryRunInvalidInputs(t *testing.T) {
 // shortNameOf, validStableID); the real run re-validates authoritatively.
 func TestCheckMirrorsMatchSetupRules(t *testing.T) {
 	for s, want := range map[string]bool{
-		"auth-node":          true,
+		"auth-node":             true,
 		"a":                     true,
 		"a-b":                   true,
 		"a1":                    true,
