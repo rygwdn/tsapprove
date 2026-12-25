@@ -27,7 +27,7 @@ mkdir -p "tsapprove-${VERSION}"
 tar -xzf "$ARCHIVE" -C "tsapprove-${VERSION}"
 ```
 
-Replace `OWNER/REPOSITORY` with the GitHub repository path. The checksum file is published beside each archive; `SHA256SUMS` in the release contains all archive checksums. The archive extracts into a versioned directory containing three executables. Install them somewhere on your `PATH`, for example:
+Replace `OWNER/REPOSITORY` with the GitHub repository path. The checksum file is published beside each archive; `SHA256SUMS` in the release contains all archive checksums plus per-binary checksums (verify those after extracting, their paths are archive-prefixed). After extracting, `tsapprove version -buildinfo` in the archive directory prints the stamped provenance — its `commit` must match the tagged commit and its `sha256` field the file's own checksum (see SPEC.md §6 "Release provenance"). The archive extracts into a versioned directory containing three executables. Install them somewhere on your `PATH`, for example:
 
 ```sh
 sudo install -m 0755 "tsapprove-${VERSION}/${ARCHIVE%.tar.gz}/tsapprove" /usr/local/bin/tsapprove
