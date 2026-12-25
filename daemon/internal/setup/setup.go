@@ -187,8 +187,14 @@ type Ops interface {
 	// AddUserToGroup adds the user as a member of the group.
 	AddUserToGroup(user, group string) error
 	// OwnPath changes ownership of the named path itself. State contents are
-	// written by the UI account and are never recursively traversed by setup.
+	// written by the UI account and are never recursively traversed by setup —
+	// except the one-shot legacy migration below.
 	OwnPath(path string, uid, gid uint32) error
+	// LegacyRootOwned reports the entries under dir (relative paths) still
+	// owned by root: the leftovers of an interrupted pre-separation setup,
+	// which ran the tsnet login as root. Read-only; symlinks are refused,
+	// never followed.
+	LegacyRootOwned(dir string) ([]string, error)
 	// RegisterService registers a generated service definition with the
 	// platform init (launchctl bootstrap system, systemctl enable --now).
 	// Both the root daemon and the UI LaunchDaemon/system unit go through
@@ -225,7 +231,8 @@ func (NoopOps) CreateUser(string, string) (uint32, uint32, error) {
 func (NoopOps) AddUserToGroup(string, string) error {
 	return errors.New("setup: refusing to modify group membership in a -dev staging run (no system changes)")
 }
-func (NoopOps) OwnPath(string, uint32, uint32) error { return nil }
+func (NoopOps) OwnPath(string, uint32, uint32) error     { return nil }
+func (NoopOps) LegacyRootOwned(string) ([]string, error) { return nil, nil }
 func (NoopOps) RegisterService(string, string, string) error {
 	return errors.New("setup: refusing to register a service in a -dev staging run (no system changes)")
 }
@@ -366,11 +373,23 @@ func Run(p Plan, ops Ops, login LoginFunc, boot BootstrapFunc, out io.Writer) (*
 			return nil, err
 		}
 		p.UIUID, p.UIGID, p.UIGroupGID = uid, ugid, gid
+		// TSA-01 legacy migration: hand entries left root-owned inside the
+		// state dir by an interrupted pre-separation setup to the UI account,
+		// before the login child (which runs as that account) trips over them.
+		if err := migrateLegacyState(ops, t.uiStateDir, uid, ugid, true, res); err != nil {
+			return nil, err
+		}
 		verb := "exists"
 		if created {
 			verb = "created"
 		}
 		res.System = append(res.System, fmt.Sprintf("%s user %s (uid %d) and handed state directory to it before login", verb, uiUser, uid))
+	} else if uiUser != "" && !p.Dev {
+		// A read-only run still detects legacy state, so the operator learns
+		// the fix before the UI account fails to log in.
+		if err := migrateLegacyState(ops, t.uiStateDir, p.UIUID, 0, false, res); err != nil {
+			return nil, err
+		}
 	}
 
 	// ---- 4. interactive Tailscale registration: config inputs come from
@@ -686,6 +705,34 @@ func identitiesFromConfig(path string) ([]string, bool) {
 
 // Login is the interactive Tailscale registration seam handled by Run's
 // login parameter; no package var is used.
+
+// migrateLegacyState closes the TSA-01 migration gap: a setup interrupted
+// between the tsnet login and the chown under the old (pre-separation) flow
+// leaves root-owned files inside the UI state directory, which the
+// unprivileged UI account can neither read nor replace. With apply it hands
+// exactly those entries to the UI account (uid/gid; symlinks are never
+// followed, see LegacyRootOwned); without apply it only reports them and the
+// --apply command that fixes them.
+func migrateLegacyState(ops Ops, stateDir string, uid, gid uint32, apply bool, res *Result) error {
+	legacy, err := ops.LegacyRootOwned(stateDir)
+	if err != nil {
+		return err
+	}
+	if len(legacy) == 0 {
+		return nil
+	}
+	if !apply {
+		res.System = append(res.System, fmt.Sprintf("detected %d root-owned legacy state entries in %s left by an interrupted pre-separation setup; re-run with --apply to hand them to the UI account", len(legacy), stateDir))
+		return nil
+	}
+	for _, rel := range legacy {
+		if err := ops.OwnPath(filepath.Join(stateDir, rel), uid, gid); err != nil {
+			return fmt.Errorf("setup: handing legacy state entry %s to the UI account: %w", rel, err)
+		}
+	}
+	res.System = append(res.System, fmt.Sprintf("handed %d root-owned legacy state entries in %s (left by an interrupted pre-separation setup) to the UI account", len(legacy), stateDir))
+	return nil
+}
 
 func ensureUIAccount(ops Ops, name, group, stateDir string) (uint32, uint32, bool, error) {
 	uid, gid, ok, err := ops.LookupUser(name)

@@ -162,6 +162,8 @@ func (DarwinOps) OwnPath(path string, uid, gid uint32) error {
 	return nil
 }
 
+func (DarwinOps) LegacyRootOwned(dir string) ([]string, error) { return legacyRootOwned(dir) }
+
 func (DarwinOps) RegisterService(goos, label, definitionPath string) error {
 	if goos != "darwin" {
 		return fmt.Errorf("darwin ops cannot register %s services", goos)

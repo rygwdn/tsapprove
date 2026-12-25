@@ -15,17 +15,18 @@ import (
 // pin the sequencing of login vs. provisioning vs. registration. It never
 // touches the system.
 type fakeOps struct {
-	groups      map[string]uint32
-	users       map[string][2]uint32
-	groupOfUser map[string]string
-	created     []string
-	added       []string
-	owned       []string
-	registered  []string
-	events      []string
-	running     map[string]bool
-	stale       map[string]bool
-	leaveStale  bool
+	groups          map[string]uint32
+	users           map[string][2]uint32
+	groupOfUser     map[string]string
+	created         []string
+	added           []string
+	owned           []string
+	registered      []string
+	events          []string
+	running         map[string]bool
+	stale           map[string]bool
+	leaveStale      bool
+	legacyRootOwned []string
 }
 
 func newFakeOps() *fakeOps {
@@ -73,6 +74,10 @@ func (f *fakeOps) OwnPath(path string, uid, gid uint32) error {
 	f.owned = append(f.owned, fmt.Sprintf("%s:%d:%d", path, uid, gid))
 	f.event("owned/" + path)
 	return nil
+}
+func (f *fakeOps) LegacyRootOwned(dir string) ([]string, error) {
+	f.event("legacy-scan/" + dir)
+	return f.legacyRootOwned, nil
 }
 func (f *fakeOps) RegisterService(goos, label, defPath string) error {
 	f.registered = append(f.registered, label+"@"+defPath)
@@ -1181,4 +1186,143 @@ func indexOf(xs []string, s string) int {
 		}
 	}
 	return -1
+}
+
+// ---------------------------------------------------------------- TSA-01 legacy migration
+
+// TestRunApplyMigratesLegacyRootOwnedState pins the TSA-01 migration: an
+// interrupted pre-separation setup left root-owned files inside the UI state
+// dir; a system --apply run hands exactly those entries to the UI account
+// before the login (which runs as that account) starts.
+func TestRunApplyMigratesLegacyRootOwnedState(t *testing.T) {
+	prefix := t.TempDir()
+	old := runtimeGOOS
+	runtimeGOOS = "darwin"
+	t.Cleanup(func() { runtimeGOOS = old })
+	p := planFor(prefix)
+	p.Dev = false
+	p.ApplySystem = true
+	p.DoLogin = true
+	p.HostStableID = testStableID
+	if err := os.MkdirAll(p.UIStateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(p.UIStateDir, "tsnet.state"), []byte("state"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ops := newFakeOps()
+	ops.groups[DefaultGroupName] = 4242
+	// scripted leftovers an interrupted old-flow run would have left root-owned
+	ops.legacyRootOwned = []string{"tsnet.state", "certs/node.crt"}
+	var out bytes.Buffer
+	res, err := Run(p, ops, loginSeesState(ops, testStableID), openBoot(new([]string), BootstrapOpened), &out)
+	if err != nil {
+		t.Fatalf("apply run: %v", err)
+	}
+	// one dir handoff + one OwnPath per legacy entry, all to the UI account
+	if len(ops.owned) != 3 {
+		t.Fatalf("ownership ops = %v (want state dir + 2 legacy entries)", ops.owned)
+	}
+	for _, want := range []string{
+		p.UIStateDir + ":1000:4242",
+		filepath.Join(p.UIStateDir, "tsnet.state") + ":1000:4242",
+		filepath.Join(p.UIStateDir, "certs", "node.crt") + ":1000:4242",
+	} {
+		if !contains(ops.owned, want) {
+			t.Fatalf("missing handoff %q in %v", want, ops.owned)
+		}
+	}
+	// the migration happens after the directory handoff and before the login
+	legacyScan := indexOf(ops.events, "legacy-scan/"+p.UIStateDir)
+	dirHandoff := indexOf(ops.events, "owned/"+p.UIStateDir)
+	loginAt := indexOf(ops.events, "login")
+	lastLegacyOwn := indexOf(ops.events, "owned/"+filepath.Join(p.UIStateDir, "certs", "node.crt"))
+	if dirHandoff < 0 || legacyScan < 0 || loginAt < 0 || lastLegacyOwn < 0 {
+		t.Fatalf("missing events: %v", ops.events)
+	}
+	if legacyScan < dirHandoff || lastLegacyOwn > loginAt {
+		t.Fatalf("legacy migration must run between the dir handoff and the login: %v", ops.events)
+	}
+	if !contains(res.System, "handed 2 root-owned legacy state entries") {
+		t.Fatalf("migration not recorded: %v", res.System)
+	}
+}
+
+// TestRunReadOnlyReportsLegacyRootOwnedState: a run without --apply detects
+// legacy state and says how to fix it — without performing any ownership
+// operation.
+func TestRunReadOnlyReportsLegacyRootOwnedState(t *testing.T) {
+	prefix := t.TempDir()
+	p := planFor(prefix)
+	p.Dev = false
+	p.DoLogin = true
+	ops := newFakeOps()
+	ops.groups[DefaultGroupName] = 4242
+	ops.users[DefaultUIUserName] = [2]uint32{1000, 4242} // account exists
+	ops.legacyRootOwned = []string{"tsnet.state"}
+	res, err := Run(p, ops, loginSeesState(ops, testStableID), neverBoot, &bytes.Buffer{})
+	if err != nil {
+		t.Fatalf("read-only run: %v", err)
+	}
+	if len(ops.owned) != 0 {
+		t.Fatalf("a read-only run must not change ownership: %v", ops.owned)
+	}
+	if !contains(res.System, "detected 1 root-owned legacy state entries") ||
+		!contains(res.System, "re-run with --apply") {
+		t.Fatalf("detection not reported: %v", res.System)
+	}
+}
+
+// TestLegacyRootOwnedIgnoresNonRootEntries: the real walk (darwin/linux)
+// reports only root-owned entries, and only what is inside the dir.
+func TestLegacyRootOwnedIgnoresNonRootEntries(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "tsnet.state"), []byte("state"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "certs"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "certs", "node.crt"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := legacyRootOwned(dir)
+	if err != nil {
+		t.Fatalf("walk of a user-owned tree must not fail: %v", err)
+	}
+	// the test files are owned by the current (non-root) user, so nothing
+	// qualifies — unless the test itself runs as root, in which case both
+	// entries do. Either way the list must match ownership exactly.
+	if os.Getuid() != 0 {
+		if len(got) != 0 {
+			t.Fatalf("non-root-owned entries must not be reported: %v", got)
+		}
+	} else if len(got) != 2 {
+		t.Fatalf("running as root, both entries qualify: %v", got)
+	}
+}
+
+// TestLegacyRootOwnedRefusesSymlink: a symlink inside the state tree is
+// refused — setup never chowns through one, even read-only.
+func TestLegacyRootOwnedRefusesSymlink(t *testing.T) {
+	dir := t.TempDir()
+	outside := t.TempDir()
+	if err := os.WriteFile(filepath.Join(outside, "bait"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(outside, "bait"), filepath.Join(dir, "link")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := legacyRootOwned(dir); err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("a symlink must fail the walk with a clear message, got %v", err)
+	}
+}
+
+// TestLegacyRootOwnedMissingDir: a not-yet-created state dir is not an
+// error — a fresh install has nothing to migrate.
+func TestLegacyRootOwnedMissingDir(t *testing.T) {
+	got, err := legacyRootOwned(filepath.Join(t.TempDir(), "does-not-exist"))
+	if err != nil || len(got) != 0 {
+		t.Fatalf("missing dir must be quiet: %v, %v", got, err)
+	}
 }

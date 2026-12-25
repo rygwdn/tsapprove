@@ -229,14 +229,20 @@ one), setup **fails closed**: it refuses to write a config with an empty
 `policy.identities` and says to pass `--policy-identities <tailnet login>`.
 Explicit overrides `--fqdn`, `--host-stable-id` and `--policy-identities` still
 work for pinned values; `--dev` staging cannot do a live login, so it must pass
-`--fqdn` (and `--policy-identities`) explicitly. With both flags, `--login` runs
-**before** `--apply`: the interactive tailnet node
-registration happens as root into the persistent UI state dir while that dir is
-still root-owned, and the `--apply` provisioning then hands the whole dir
-(0700, tsnet state included) to the dedicated UI service account in one chown —
-a login performed after the chown would leave root-owned state files inside the
-account's dir, which the unprivileged UI could neither read nor replace. A
-`--login`-only re-run re-chowns the dir as well, if the account already exists.
+`--fqdn` (and `--policy-identities`) explicitly. Provisioning runs **before**
+the login (TSA-01 privilege separation): `--apply` creates or reuses the
+dedicated UI service account and hands it the persistent state dir (0700,
+directory only — the privileged setup process never recursively traverses
+UI-owned state), and the interactive tailnet registration then runs in a
+same-binary child process holding only the UI account's uid, primary gid and
+socket group, so the login writes tsnet state files as the account that will
+own them. A `--login`-only re-run performs no privileged ownership operation
+at all. One legacy case is migrated explicitly: a setup interrupted under the
+old root-login flow can leave root-owned files inside the state dir, which the
+unprivileged UI account can neither read nor replace. Setup detects them on
+every run (a walk that refuses symlinks and never chowns through one), hands
+exactly those entries to the UI account under `--apply`, and on a read-only
+run reports them and the `--apply` command that fixes them.
 The login captures the node's stable ID (`ipnstate` Status `Self.ID`, an
 opaque string such as `nEWB6iTQK611CNTRL`) and writes its SHA-256 (64 hex)
 into the generated config as `host_stable_id` (the daemon binds
@@ -613,6 +619,12 @@ capability role. The audit labels UI-forwarded peer identity as a socket claim,
 not an independently verified daemon fact. A compromised UI can still lie
 about an uncredentialed tailnet peer's identity; preventing that requires a
 verifier channel from the daemon to Tailscale or a daemon-owned tailnet node.
+The trust boundary of those UI-supplied facts is admission and labeling, never
+execution authority: whatever identity the UI claims, no request becomes
+executable without a verified passkey assertion — issued under the statement's
+challenge by a registered credential whose (identity, device) binding the
+daemon itself rechecks — so a lying UI gains at most denial of service plus
+UI deception, not an approval (TSA-04/05).
 
 WebAuthn signature counters are clone-detection signals, not proof of physical
 device binding. Synced passkeys can legitimately report zero counters or share
@@ -659,3 +671,13 @@ WebAuthn library's verification rules.
    therefore not stopped by the counter — only by the binding of credential to
    (identity, device) and by the challenge. See §4, "Signature counters and cloned
    authenticators".
+6. **Approved-command containment is deferred (TSA-14).** An approved command
+   runs as root, by design — the whole point is privileged execution — via a
+   direct `execve` of the statement's exact argv (no shell, fixed base
+   environment, own process group, killed on timeout, bounded concurrency and
+   output). But it runs in the daemon's process context: no cgroup, namespace,
+   or seccomp isolation, and inherited umask and file descriptors short of the
+   ones it needs. Execution is therefore exactly as trustworthy as the
+   statement the operator approved — no more, no less. Stronger per-execution
+   containment (a dedicated cgroup or sandbox per run) is a possible future
+   improvement, deliberately deferred from this pass.

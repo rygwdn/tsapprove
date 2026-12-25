@@ -25,7 +25,8 @@ func (UnsupportedOps) CreateUser(string, string) (uint32, uint32, error) {
 func (UnsupportedOps) AddUserToGroup(string, string) error {
 	return fmt.Errorf("setup: no system operations on this platform")
 }
-func (UnsupportedOps) OwnPath(string, uint32, uint32) error { return nil }
+func (UnsupportedOps) OwnPath(string, uint32, uint32) error     { return nil }
+func (UnsupportedOps) LegacyRootOwned(string) ([]string, error) { return nil, nil }
 func (UnsupportedOps) RestartService(string, string, string) error {
 	return errors.New("setup: no service manager on this platform")
 }

@@ -106,6 +106,8 @@ func (LinuxOps) OwnPath(path string, uid, gid uint32) error {
 	return nil
 }
 
+func (LinuxOps) LegacyRootOwned(dir string) ([]string, error) { return legacyRootOwned(dir) }
+
 func (LinuxOps) RestartService(goos, label, definitionPath string) error {
 	if goos != "linux" {
 		return fmt.Errorf("linux ops cannot restart %s services", goos)
