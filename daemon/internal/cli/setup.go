@@ -60,7 +60,7 @@ func Setup(st Streams, args []string) error {
 	hostID := fs.String("host-stable-id", "", "explicit override: this host's tailnet node stable ID, 64 hex characters (default: captured from the login)")
 	identities := fs.String("policy-identities", "", "explicit override: comma-separated tailnet identities admitted as approvers (default: the login's authenticated user)")
 	apply := fs.Bool("apply", false, "perform the system operations (group, UI service account, service registration) — the default for a root system install; never in a staging run")
-	login := fs.Bool("login", false, "force the interactive Tailscale node registration now (implicit with a short NAME), as root, into the persistent UI state dir")
+	login := fs.Bool("login", false, "force interactive Tailscale registration now; setup runs tsnet under the dedicated UI account")
 	force := fs.Bool("force", false, "overwrite existing files whose content differs")
 	dev := fs.Bool("dev", false, "unprivileged staging seam: stage into -prefix with no system changes")
 	var dryRun bool
@@ -206,11 +206,16 @@ func splitList(s string) []string {
 // refused loudly (both the UI seam and setup's own FQDN check).
 //
 // The sign-in link is printed once by the registration seam to stdout; no
-// secret is passed in argv, logged, or stored. This runs as root (setup is
-// root-only) but performs no privileged operation: the tsnet node state dir
-// is the one the unprivileged UI service later owns (ownership is handed
-// over by the --apply user provisioning, and re-claimed after every login).
+// secret is passed in argv, logged, or stored. Root setup starts a child under
+// the dedicated UI account; all tsnet state access happens in that child.
 func loginImpl(p setup.Plan, uiStateDir string) (setup.LoginResult, error) {
+	if p.UIUID == 0 || p.UIGID == 0 {
+		return setup.LoginResult{}, errors.New("setup: UI account must be provisioned before tsnet login")
+	}
+	return runLoginAsUIUser(p, uiStateDir)
+}
+
+func loginImplCore(p setup.Plan, uiStateDir string) (setup.LoginResult, error) {
 	hostname := p.Name
 	if hostname == "" {
 		hostname = app.ShortName(p.FQDN)

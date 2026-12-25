@@ -12,10 +12,10 @@
 // -w --wait, -d --cwd), and every legacy single-dash long spelling
 // (-config, -socket, …) keeps working unchanged.
 //
-// The privilege gates live in internal/privs (both real and effective uid)
-// and internal/launch (platform service-manager launch context for
-// `daemon -service`). There is no setuid anywhere: root arrives only from
-// launchd/systemd or a root shell.
+// privilege gates live in internal/privs (both real and effective uid) and
+// internal/launch (platform service-manager launch context for
+// `daemon -service`). The setup login helper uses a child-only credential
+// drop; the executable itself is never setuid.
 //
 // Every subcommand's implementation lives in internal/cli (and internal/setup,
 // ui/app); the deprecated tsapproved/tsapprove-ui binaries share the exact
@@ -39,6 +39,13 @@ func run(args []string) int {
 	if len(args) < 1 {
 		usage()
 		return 2
+	}
+	if args[0] == "__setup-login" {
+		if err := cli.SetupLoginChild(); err != nil {
+			fmt.Fprintln(os.Stderr, "tsapprove setup login helper:", err)
+			return 1
+		}
+		return 0
 	}
 	st := cli.Streams{Out: os.Stdout, Err: os.Stderr, Prog: "tsapprove"}
 	var exit int

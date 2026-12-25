@@ -449,6 +449,64 @@ func TestRunDoesNotReportRestartSuccessWhileExecutableRemainsStale(t *testing.T)
 	}
 }
 
+func TestRunApplyProvisionsUIUserBeforeLogin(t *testing.T) {
+	prefix := t.TempDir()
+	p := namePlan(prefix)
+	p.Dev = false
+	p.ApplySystem = true
+	p.DoLogin = true
+	ops := newFakeOps()
+	ops.groups[DefaultGroupName] = 4242
+	login := func(p Plan, _ string) (LoginResult, error) {
+		if _, ok := ops.users[DefaultUIUserName]; !ok {
+			return LoginResult{}, fmt.Errorf("UI user is not provisioned before login")
+		}
+		if p.UIUID == 0 || p.UIGID == 0 || p.UIGroupGID != 4242 {
+			return LoginResult{}, fmt.Errorf("login received invalid UI credentials uid=%d gid=%d socket-gid=%d", p.UIUID, p.UIGID, p.UIGroupGID)
+		}
+		ops.event("login-as-ui-user")
+		return LoginResult{FQDN: "auth-node.example-tailnet.ts.net", StableID: testStableID}, nil
+	}
+	_, err := Run(p, ops, login, openBoot(new([]string), BootstrapOpened), &bytes.Buffer{})
+	if err != nil {
+		t.Fatalf("apply+login run: %v", err)
+	}
+	if indexOf(ops.events, "create-user/"+DefaultUIUserName) >= indexOf(ops.events, "login-as-ui-user") {
+		t.Fatalf("UI user must be provisioned before login: %v", ops.events)
+	}
+}
+
+func TestRunApplyRerunReusesUIUserBeforeLogin(t *testing.T) {
+	prefix := t.TempDir()
+	old := runtimeGOOS
+	runtimeGOOS = "darwin"
+	t.Cleanup(func() { runtimeGOOS = old })
+	p := namePlan(prefix)
+	p.Dev = false
+	p.ApplySystem = true
+	ops := newFakeOps()
+	ops.groups[DefaultGroupName] = 4242
+	for run := 0; run < 2; run++ {
+		before := len(ops.events)
+		_, err := Run(p, ops, loginSeesStateFull(ops, testStableID, "auth-node.example-tailnet.ts.net", "approver@example.org"), openBoot(new([]string), BootstrapOpened), &bytes.Buffer{})
+		if err != nil {
+			t.Fatalf("apply run %d: %v", run+1, err)
+		}
+		events := ops.events[before:]
+		loginAt := indexOf(events, "login")
+		ownedAt := indexPrefix(events, "owned/")
+		if loginAt < 0 || ownedAt < 0 || ownedAt > loginAt {
+			t.Fatalf("run %d must set state-dir ownership before login: %v", run+1, events)
+		}
+		if countPrefix(events, "owned/") != 1 {
+			t.Fatalf("run %d must only hand off the state directory once: %v", run+1, events)
+		}
+	}
+	if countPrefix(ops.events, "create-user/") != 1 {
+		t.Fatalf("rerun must reuse the UI account: %v", ops.events)
+	}
+}
+
 func TestRunApplyLoginOrdering(t *testing.T) {
 	prefix := t.TempDir()
 	old := runtimeGOOS
@@ -470,31 +528,12 @@ func TestRunApplyLoginOrdering(t *testing.T) {
 	if !contains(res.System, "tailscale: node registered") {
 		t.Fatalf("login not recorded: %v", res.System)
 	}
-	// login strictly before any ownership change or registration
-	firstOwned := -1
-	firstRegistered := -1
-	for i, e := range ops.events {
-		switch {
-		case strings.HasPrefix(e, "owned/") && firstOwned == -1:
-			firstOwned = i
-		case strings.HasPrefix(e, "registered/") && firstRegistered == -1:
-			firstRegistered = i
-		}
-	}
+	// ownership is established before login; privileged setup does not
+	// recursively revisit state after the UI account writes it.
+	firstOwned := indexPrefix(ops.events, "owned/")
 	loginAt := indexOf(ops.events, "login")
-	if loginAt == -1 {
-		t.Fatal("login event not recorded by the test fake")
-	}
-	if firstOwned == -1 || firstOwned < loginAt {
-		t.Fatalf("first ownership change must follow the login; events=%v", ops.events)
-	}
-	if firstRegistered == -1 || firstRegistered < loginAt {
-		t.Fatalf("first registration must follow the login; events=%v", ops.events)
-	}
-	// the apply chown happens after the login, so root-owned login output is
-	// handed over in the same run
-	if len(ops.owned) == 0 {
-		t.Fatal("state dir must be handed to the UI account")
+	if firstOwned < 0 || loginAt < 0 || firstOwned > loginAt || len(ops.owned) != 1 {
+		t.Fatalf("one state-directory ownership handoff must precede login; events=%v owned=%v", ops.events, ops.owned)
 	}
 	// both services registered in the same one-command run
 	if len(ops.registered) != 2 {
@@ -520,10 +559,9 @@ func TestRunApplyLoginOrdering(t *testing.T) {
 	}
 }
 
-// TestRunLoginOnlyReChowns pins the safety re-chown: a --login-only re-run
-// after a previous --apply must hand the root-owned login output back to the
-// UI account even without --apply this run.
-func TestRunLoginOnlyReChowns(t *testing.T) {
+// TestRunLoginOnlyDoesNotReown pins the privilege boundary: a login-only
+// plan cannot use privileged ownership operations on the UI state tree.
+func TestRunLoginOnlyDoesNotReown(t *testing.T) {
 	prefix := t.TempDir()
 	old := runtimeGOOS
 	runtimeGOOS = "darwin"
@@ -535,15 +573,12 @@ func TestRunLoginOnlyReChowns(t *testing.T) {
 	ops.groups[DefaultGroupName] = 4242
 	ops.users[DefaultUIUserName] = [2]uint32{1000, 4242} // exists from a previous --apply
 	var out bytes.Buffer
-	res, err := Run(p, ops, loginSeesState(ops, testStableID), neverBoot, &out)
+	_, err := Run(p, ops, loginSeesState(ops, testStableID), neverBoot, &out)
 	if err != nil {
 		t.Fatalf("login-only run: %v", err)
 	}
-	if len(ops.owned) != 1 || !strings.HasPrefix(ops.owned[0], p.UIStateDir+":1000:4242") {
-		t.Fatalf("post-login re-chown missing: owned=%v (system: %v)", ops.owned, res.System)
-	}
-	if indexOf(ops.events, "login") > indexOf(ops.events, "owned/"+p.UIStateDir) {
-		t.Fatalf("re-chown must follow the login; events=%v", ops.events)
+	if len(ops.owned) != 0 {
+		t.Fatalf("login-only run must not perform privileged state ownership operations: %v", ops.owned)
 	}
 	// without --apply nothing is registered
 	if len(ops.registered) != 0 {
@@ -1116,6 +1151,25 @@ func contains(xs []string, s string) bool {
 		}
 	}
 	return false
+}
+
+func countPrefix(xs []string, prefix string) int {
+	count := 0
+	for _, x := range xs {
+		if strings.HasPrefix(x, prefix) {
+			count++
+		}
+	}
+	return count
+}
+
+func indexPrefix(xs []string, prefix string) int {
+	for i, x := range xs {
+		if strings.HasPrefix(x, prefix) {
+			return i
+		}
+	}
+	return -1
 }
 
 func indexOf(xs []string, s string) int {
