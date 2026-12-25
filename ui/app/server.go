@@ -369,12 +369,8 @@ func (h *Handler) handleApprovalPage(w http.ResponseWriter, r *http.Request) {
 	data := approvalData{
 		ID: p.ID, Rendered: p.Rendered, Challenge: p.Challenge,
 		Hostname: h.cfg.FQDN, Requester: requesterName(p.RequesterUID),
-		Issued:  formatMoment(p.IssuedAt, time.Now()),
+		Issued: formatMoment(p.IssuedAt, time.Now()),
 		Expires: formatMoment(p.ExpiresAt, time.Now()),
-		Cwd:     p.Cwd, Reason: p.Reason, Env: p.Env,
-	}
-	for i, arg := range p.Argv {
-		data.Command = append(data.Command, commandArg{Text: shellQuote(arg), Executable: i == 0})
 	}
 	h.render(w, "approval.html", data)
 }
@@ -603,15 +599,6 @@ type approvalData struct {
 	Requester string
 	Issued    momentData
 	Expires   momentData
-	Command   []commandArg
-	Cwd       string
-	Env       []protocol.DisplayEnv
-	Reason    string
-}
-
-type commandArg struct {
-	Text       string
-	Executable bool
 }
 
 type momentData struct {
@@ -675,10 +662,6 @@ func plural(n int) string {
 		return ""
 	}
 	return "s"
-}
-
-func shellQuote(s string) string {
-	return "'" + strings.ReplaceAll(s, "'", `'"'"'`) + "'"
 }
 
 type deniedData struct {
