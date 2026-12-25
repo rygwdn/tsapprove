@@ -88,7 +88,7 @@ func legacyUsage(prog string) string {
   result   -socket <path> -id <hex> [-wait 30s]
   pending  -socket <path>
   ping     -socket <path>
-  audit verify -config <file>
+  audit verify -config <file> [-logfile <file> | <logfile>] [--offline | --live]
   bootstrap enroll -config <file>            open the one-time first-approver window
   config check -config <file>               validate a config file and exit
 `, prog)
@@ -550,33 +550,77 @@ func ConfigCheck(st Streams, args []string) error {
 	return nil
 }
 
-// Audit re-walks the hash chain and re-verifies every stored approval
-// assertion against the statement-derived challenge and the enrollment.
+// Audit implements `audit verify`: walk the log's hash chain and re-verify
+// every stored approval assertion offline, from the log's own evidence
+// (enroll records carry the credential public keys and (identity, device)
+// bindings, so revoked credentials still verify).  Two shapes:
+//
+//	audit verify -config <file>            live log, read from the config
+//	audit verify -config <file> <logfile>  offline: verify a copied logfile
+//	                                       plus its rotated siblings
+//
+// --offline forces the second shape's semantics on an explicit -logfile
+// flag; --live restores the pre-TSA-10 behaviour (verify against the live
+// registry in the config's creds.json).
 func Audit(st Streams, args []string) error {
 	if len(args) == 0 || args[0] != "verify" {
 		return errors.New("audit: expected 'verify'")
 	}
 	fs := flag.NewFlagSet("audit verify", flag.ContinueOnError)
 	configPath := strFlag(fs, "config", "c", "", "config.toml path")
+	logfile := fs.String("logfile", "", "audit log file to verify (default: the log named in the config)")
+	offline := fs.Bool("offline", false, "verify purely from the log's own evidence, ignoring the live credential registry")
+	live := fs.Bool("live", false, "verify assertions against the live credential registry (pre-TSA-10 behaviour; revoked credentials cannot be re-verified this way)")
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
 	}
 	if *configPath == "" {
 		return errors.New("audit verify: --config is required")
 	}
+	if *offline && *live {
+		return errors.New("audit verify: --offline and --live are mutually exclusive")
+	}
 	cfg, err := daemon.LoadConfig(*configPath)
 	if err != nil {
 		return err
 	}
-	store, err := daemon.NewStore(cfg, nil, nil, time.Now, daemon.ExecRunner{})
+	path := cfg.AuditPath
+	if *logfile != "" {
+		path = *logfile
+	}
+	if fs.NArg() == 1 {
+		path = fs.Arg(0)
+	} else if fs.NArg() > 1 {
+		return errors.New("audit verify: at most one logfile argument")
+	}
+	rep, err := auditVerify(cfg, path, *live)
 	if err != nil {
 		return err
+	}
+	fmt.Fprintf(st.Out, "audit ok: %d entries, %d approvals, last hash %s\n", rep.Entries, rep.Approvals, rep.LastHash)
+	return nil
+}
+
+// auditVerify runs the offline (or legacy live) verification over path.  It
+// lives behind one function so the mode selection is testable without the
+// flag plumbing.
+func auditVerify(cfg daemon.Config, path string, live bool) (daemon.VerifyReport, error) {
+	if !live {
+		wa, err := daemon.NewOfflineWebAuthn(cfg)
+		if err != nil {
+			return daemon.VerifyReport{}, err
+		}
+		return daemon.VerifyAuditOffline(path, wa, cfg.HostStableID)
+	}
+	store, err := daemon.NewStore(cfg, nil, nil, time.Now, daemon.ExecRunner{})
+	if err != nil {
+		return daemon.VerifyReport{}, err
 	}
 	wa, err := daemon.NewWebAuthn(cfg, store)
 	if err != nil {
-		return err
+		return daemon.VerifyReport{}, err
 	}
-	rep, err := daemon.VerifyAudit(cfg.AuditPath, func(entry daemon.AuditEntry) error {
+	return daemon.VerifyAudit(path, func(entry daemon.AuditEntry) error {
 		if entry.Statement == nil || entry.Assertion == nil || entry.Identity == nil {
 			return errors.New("approval entry is missing stored evidence")
 		}
@@ -599,9 +643,4 @@ func Audit(st Streams, args []string) error {
 		}
 		return wa.VerifyStoredAssertion(*entry.Identity, stmt, []byte(*entry.Assertion))
 	})
-	if err != nil {
-		return err
-	}
-	fmt.Fprintf(st.Out, "audit ok: %d entries, %d approvals, last hash %s\n", rep.Entries, rep.Approvals, rep.LastHash)
-	return nil
 }

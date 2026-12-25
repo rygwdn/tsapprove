@@ -37,6 +37,14 @@ func NewWebAuthn(cfg Config, store *Store) (*WebAuthn, error) {
 	return &WebAuthn{wa: wa, cfg: cfg, store: store}, nil
 }
 
+// NewOfflineWebAuthn builds a WebAuthn verifier with no live credential
+// registry, for offline audit verification of a copied log: every credential
+// must come from the log's own enroll evidence via
+// VerifyStoredAssertionDetailed's explicit credential set.
+func NewOfflineWebAuthn(cfg Config) (*WebAuthn, error) {
+	return NewWebAuthn(cfg, nil)
+}
+
 // waUser is one identity's view of the credential registry.
 type waUser struct {
 	id    []byte
@@ -185,27 +193,58 @@ func (w *WebAuthn) LockCredential(id []byte) (unlock func()) {
 // challenge must be re-derivable from the stored statement and the assertion
 // must verify against the enrolled credential.  Used by `audit verify`.
 func (w *WebAuthn) VerifyStoredAssertion(identity string, statement []byte, assertionJSON []byte) error {
+	_, _, err := w.VerifyStoredAssertionDetailed(identity, nil, statement, assertionJSON)
+	return err
+}
+
+// VerifyStoredAssertionDetailed is VerifyStoredAssertion against an explicit
+// credential set (nil = the live registry credentials bound to identity).
+// `audit verify` passes the single credential the entry claims signed, so
+// it can check the signing credential is the named one and read back the
+// counter the assertion's authenticator data presented.  It returns the
+// credential id that verified and that presented counter.
+func (w *WebAuthn) VerifyStoredAssertionDetailed(identity string, creds []webauthn.Credential, statement []byte, assertionJSON []byte) ([]byte, uint32, error) {
 	stmt, err := core.CheckStatement(statement)
 	if err != nil {
-		return err
+		return nil, 0, err
 	}
 	challenge := core.Challenge(stmt)
 	parsed, err := protocol.ParseCredentialRequestResponseBody(bytes.NewReader(assertionJSON))
 	if err != nil {
-		return fmt.Errorf("stored assertion: %w", err)
+		return nil, 0, fmt.Errorf("stored assertion: %w", err)
 	}
-	_, session, err := w.BeginLogin(identity, challenge)
+	if creds == nil {
+		if w.store == nil {
+			return nil, 0, errors.New("identity has no enrolled credential (offline verifier: the log carries no enroll evidence for this credential)")
+		}
+		creds = w.store.CredentialsFor(identity)
+	}
+	if len(creds) == 0 {
+		return nil, 0, errors.New("identity has no enrolled credential")
+	}
+	// Copy: an archived assertion is verified for authenticity, not replay —
+	// the registry counter has already advanced past it, and the stored
+	// records must not be mutated by verification.
+	ucreds := make([]webauthn.Credential, len(creds))
+	copy(ucreds, creds)
+	for i := range ucreds {
+		ucreds[i].Authenticator.SignCount = 0
+	}
+	u := w.userWithCreds(identity, ucreds)
+	_, session, err := w.wa.BeginLogin(u,
+		webauthn.WithChallenge(challenge),
+		webauthn.WithUserVerification(protocol.VerificationRequired))
 	if err != nil {
-		return err
+		return nil, 0, err
 	}
-	u := w.user(identity)
-	// An archived assertion is verified for authenticity, not replay: the
-	// live registry counter has already advanced past it.
-	for i := range u.creds {
-		u.creds[i].Authenticator.SignCount = 0
+	cred, err := w.wa.ValidateLogin(u, *session, parsed)
+	if err != nil {
+		return nil, 0, err
 	}
-	if _, err := w.wa.ValidateLogin(u, *session, parsed); err != nil {
-		return err
-	}
-	return nil
+	return cred.ID, parsed.Response.AuthenticatorData.Counter, nil
+}
+
+func (w *WebAuthn) userWithCreds(identity string, creds []webauthn.Credential) waUser {
+	h := sha256.Sum256([]byte("tsapprove/user/v1\x00" + identity))
+	return waUser{id: h[:16], name: identity, creds: creds}
 }

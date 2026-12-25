@@ -114,6 +114,8 @@ func Decode(b []byte) (s m_Statement.Statement, ok bool) {
 // It never derives display fields from Render, which remains the daemon's
 // independent canonical text representation.
 type DisplayData struct {
+	HostStableID []byte
+	ApprovalID   []byte
 	IssuedAt     int64
 	ExpiresAt    int64
 	RequesterUID uint32
@@ -129,6 +131,8 @@ func DecodeDisplayData(b []byte) (DisplayData, bool) {
 		return DisplayData{}, false
 	}
 	d := DisplayData{
+		HostStableID: Bytes(s.Dtor_hostStableId()),
+		ApprovalID:   Bytes(s.Dtor_approvalId()),
 		IssuedAt:     s.Dtor_issuedAt().Int64(),
 		ExpiresAt:    s.Dtor_expiresAt().Int64(),
 		RequesterUID: s.Dtor_requesterUid().Uint32(),
