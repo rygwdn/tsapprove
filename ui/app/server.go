@@ -49,6 +49,10 @@ type Handler struct {
 
 	tpl  *template.Template
 	push *pushStore
+	// pushClient/pushTimeout are the TSA-12 egress-guarded send path;
+	// left nil/zero they fall back to newPushHTTPClient/the default timeout.
+	pushClient  *http.Client
+	pushTimeout time.Duration
 	// sem bounds concurrently in-flight handlers (TSA-06): one slot per
 	// request, released exactly once when the handler returns — including
 	// on panic, where net/http's recovery still unwinds through it.
@@ -77,7 +81,7 @@ func NewHandler(cfg Config, client *Client, whois WhoIsClient, selfID string, lo
 	if err != nil {
 		return nil, err
 	}
-	return &Handler{cfg: cfg, client: client, whois: whois, selfID: selfID, logf: logf, tpl: tpl, push: newPushStore(cfg.StateDir), sem: make(chan struct{}, cfg.MaxHandlers)}, nil
+	return &Handler{cfg: cfg, client: client, whois: whois, selfID: selfID, logf: logf, tpl: tpl, push: newPushStore(cfg.StateDir), pushClient: newPushHTTPClient(), pushTimeout: 10 * time.Second, sem: make(chan struct{}, cfg.MaxHandlers)}, nil
 }
 
 // Mux returns the fully wired HTTP handler: security headers on every
@@ -126,6 +130,7 @@ func (h *Handler) Mux() http.Handler {
 	mux.Handle("GET /{$}", h.gateNarrowed(http.HandlerFunc(h.handleIndex)))
 	mux.Handle("GET /push/key", h.gateNarrowed(http.HandlerFunc(h.handlePushKey)))
 	mux.Handle("POST /push/subscribe", h.gateNarrowed(h.csrfCheck(http.HandlerFunc(h.handlePushSubscribe))))
+	mux.Handle("POST /push/unsubscribe", h.gateNarrowed(h.csrfCheck(http.HandlerFunc(h.handlePushUnsubscribe))))
 	mux.Handle("GET /events", h.gateNarrowed(http.HandlerFunc(h.handleEvents)))
 
 	mux.Handle("GET /a/{id}", h.gateNarrowed(http.HandlerFunc(h.handleApprovalPage)))

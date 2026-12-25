@@ -953,8 +953,11 @@ func TestPushSubscribeStoresDevice(t *testing.T) {
 	if resp.StatusCode != http.StatusOK || keyResp.Key == "" {
 		t.Fatalf("GET /push/key = %d key=%q", resp.StatusCode, keyResp.Key)
 	}
-	sub := `{"endpoint":"https://push.example/abc","keys":{"auth":"YXV0aA","p256dh":"cDI1NmRo"}}`
+	sub := `{"endpoint":"https://push.example/abc","keys":{"auth":"AAAAAAAAAAAAAAAAAAAAAA","p256dh":"BNuGlWTsc2FJ12MsX6UyCdd0hV0U5FS6nfIuv3u-J6VJwiNu_pDCS5gGjGL4QYtccpnbbKpxmHE533llm6qmJkw"}}`
 	resp = csrfPost(t, ts.URL+"/push/subscribe", "application/json", strings.NewReader(sub))
+	if err != nil {
+		t.Fatal(err)
+	}
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("POST /push/subscribe = %d", resp.StatusCode)
