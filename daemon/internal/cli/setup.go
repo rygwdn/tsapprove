@@ -63,6 +63,7 @@ func Setup(st Streams, args []string) error {
 	login := fs.Bool("login", false, "force interactive Tailscale registration now; setup runs tsnet under the dedicated UI account")
 	force := fs.Bool("force", false, "overwrite existing files whose content differs")
 	dev := fs.Bool("dev", false, "unprivileged staging seam: stage into -prefix with no system changes")
+	relaxed := fs.Bool("relaxed-units", false, "generate the RELAXED Linux service profile: drops ProtectSystem/ReadWritePaths/PrivateTmp/RestrictAddressFamilies (trade-off documented in SPEC §4) so the services load on hosts where the strict sandbox breaks them")
 	var dryRun bool
 	fs.BoolVar(&dryRun, "dry-run", false, "truly read-only check: validate the plan and report what a run would do; no files are written and no system operations are performed")
 	fs.BoolVar(&dryRun, "check", false, "alias for -dry-run")
@@ -122,6 +123,7 @@ func Setup(st Streams, args []string) error {
 		DoLogin:          *login,
 		Force:            *force,
 		Dev:              *dev,
+		RelaxedUnits:     *relaxed,
 	}
 	if dryRun {
 		return checkSetup(st, plan, setupOps())

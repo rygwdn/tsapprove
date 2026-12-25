@@ -99,6 +99,14 @@ type Plan struct {
 	// Dev is the unprivileged staging seam: it refuses ApplySystem and says
 	// so loudly.
 	Dev bool
+	// RelaxedUnits selects the RELAXED Linux service profile (--relaxed-units)
+	// for the generated systemd units and the NixOS module: the sandbox axes
+	// SPEC §4 documents (ProtectSystem, ReadWritePaths, PrivateTmp,
+	// RestrictAddressFamilies) are dropped so the services load on hosts
+	// where the strict sandbox genuinely breaks them. The trade-off is stated
+	// in SPEC §4 and in every generated definition's own comment; the safe
+	// default is unchanged when this is false.
+	RelaxedUnits bool
 }
 
 // Install constants: the only paths setup writes outside a -prefix. They are
@@ -324,6 +332,41 @@ func Run(p Plan, ops Ops, login LoginFunc, boot BootstrapFunc, out io.Writer) (*
 		uiUser = DefaultUIUserName
 	}
 
+	// ---- 0. NixOS phase 1 (TSA-16): the declarative group/account do not
+	// exist yet, so there is nothing safe to log into or configure against.
+	// Emit the NixOS module and stop: importing it and rebuilding creates
+	// the accounts; the re-run then takes the normal path minus every
+	// imperative system operation. Nothing is written outside the share
+	// dir, and no Ops mutation runs.
+	nixos := p.onNixOS()
+	if nixos && p.ApplySystem && uiUser != "" {
+		_, groupOK, gErr := ops.LookupGroup(group)
+		if gErr != nil {
+			return nil, fmt.Errorf("setup: looking up group %s: %w", group, gErr)
+		}
+		_, _, userOK, uErr := ops.LookupUser(uiUser)
+		if uErr != nil {
+			return nil, fmt.Errorf("setup: looking up UI user %s: %w", uiUser, uErr)
+		}
+		if !groupOK || !userOK {
+			modPath := filepath.Join(t.shareDir, NixOSModuleRelPath)
+			if err := writeNixOSModule(p, t, res); err != nil {
+				return nil, err
+			}
+			res.System = append(res.System,
+				"NixOS detected: group/account/services are declarative — emitted "+modPath+"; no imperative provisioning (groupadd/useradd/usermod/systemctl) was performed")
+			res.Next = append(res.Next,
+				"import the emitted NixOS module into your configuration (imports = [ "+modPath+" ];) and run: sudo nixos-rebuild switch",
+				"then re-run this setup command: the declarative group/account now exist, so setup writes the config, runs the login as the UI account, and re-emits the module with the derived FQDN/identities baked in")
+			fmt.Fprintln(out, "setup: NixOS detected — imperative provisioning would be clobbered by activation; emitted the NixOS module instead:")
+			fmt.Fprintln(out, "  "+modPath)
+			for _, s := range res.Next {
+				fmt.Fprintln(out, "next:", s)
+			}
+			return res, nil
+		}
+	}
+
 	// ---- 1. group resolution (read-only unless --apply in a system run)
 	gid, err := resolveGID(p, ops, group)
 	if err != nil {
@@ -374,7 +417,27 @@ func Run(p Plan, ops Ops, login LoginFunc, boot BootstrapFunc, out io.Writer) (*
 	// ---- 3. provision the UI account before any login. This is the only
 	// account that may access the tsnet state tree; the root setup process
 	// owns parent directories and service registration only.
-	if p.ApplySystem && uiUser != "" {
+	if nixos && p.ApplySystem && uiUser != "" {
+		// NixOS phase 2: the module created the account (phase 1 guarantees
+		// it exists). Only the state-dir handoff is imperative filesystem
+		// work activation does not own; membership and the account itself
+		// stay declarative.
+		uid, ugid, ok, err := ops.LookupUser(uiUser)
+		if err != nil {
+			return nil, fmt.Errorf("setup: lookup UI user %s: %w", uiUser, err)
+		}
+		if !ok {
+			return nil, fmt.Errorf("setup: UI user %s does not exist; import the emitted NixOS module and run nixos-rebuild switch, then re-run setup", uiUser)
+		}
+		p.UIUID, p.UIGID, p.UIGroupGID = uid, ugid, gid
+		if err := ops.OwnPath(t.uiStateDir, uid, ugid); err != nil {
+			return nil, fmt.Errorf("setup: handing %s to %s: %w", t.uiStateDir, uiUser, err)
+		}
+		if err := migrateLegacyState(ops, t.uiStateDir, uid, ugid, true, res); err != nil {
+			return nil, err
+		}
+		res.System = append(res.System, fmt.Sprintf("NixOS: user %s exists declaratively (module; no useradd/usermod) and handed state directory to it before login", uiUser))
+	} else if p.ApplySystem && uiUser != "" {
 		uid, ugid, created, err := ensureUIAccount(ops, uiUser, group, t.uiStateDir)
 		if err != nil {
 			return nil, err
@@ -550,7 +613,7 @@ func Run(p Plan, ops Ops, login LoginFunc, boot BootstrapFunc, out io.Writer) (*
 	// path the `bootstrap enroll` verb uses), so the operator finishes
 	// enrollment in the same terminal instead of running a second command.
 	bootstrapAttempted := false
-	if p.ApplySystem && daemonRegistered {
+	if p.ApplySystem && daemonRegistered && !nixos {
 		if boot == nil {
 			return nil, errors.New("setup: no bootstrap implementation linked (a system --apply run opens the first-approver bootstrap window itself)")
 		}
@@ -570,6 +633,12 @@ func Run(p Plan, ops Ops, login LoginFunc, boot BootstrapFunc, out io.Writer) (*
 		default:
 			return nil, fmt.Errorf("setup: unknown bootstrap outcome %q", outcome)
 		}
+	} else if p.ApplySystem && nixos {
+		// The Nix-managed daemon is not restarted by setup, so it may not
+		// be serving the just-written config yet; opening the window here
+		// would fail or, worse, race a stale config. The operator opens
+		// it after the rebuild/restart (nextSteps says so).
+		res.System = append(res.System, "NixOS: first-approver bootstrap window NOT opened by setup — after `sudo nixos-rebuild switch` and restarting tsapprove-daemon/tsapprove-ui, run `"+t.bin+" bootstrap enroll -config "+t.configPath+"` as root")
 	} else if p.ApplySystem {
 		res.System = append(res.System, "first-approver bootstrap window NOT opened: the daemon service was not registered this run (see above); run `"+t.bin+" bootstrap enroll -config "+t.configPath+"` as root once it is up")
 	}
@@ -772,6 +841,10 @@ func resolveGID(p Plan, ops Ops, group string) (uint32, error) {
 		return gid, nil
 	}
 	if p.ApplySystem && p.Prefix == "" {
+		if p.onNixOS() {
+			// groupadd would be clobbered/unrecorded by activation.
+			return 0, fmt.Errorf("setup: group %s does not exist; on NixOS it is declarative — import the emitted module (share/tsapprove/nixos/tsapprove.nix), run nixos-rebuild switch, then re-run", group)
+		}
 		gid, err := ops.CreateGroup(group, 0)
 		if err != nil {
 			return 0, fmt.Errorf("setup: creating group %s: %w", group, err)
@@ -892,8 +965,15 @@ func writeServiceDefs(p Plan, t targets, res *Result) error {
 			struct{ rel, body string }{"launchd/" + DaemonLabel + ".plist", daemonPlist(t)},
 			struct{ rel, body string }{"launchd/" + UIDaemonLabel + ".plist", uiPlist(t, p)})
 	case "linux":
+		if runtimeGOOS == "linux" && nixOSHost() {
+			// NixOS (TSA-16): stage the declarative module instead of
+			// systemd units — copies under /etc/systemd/system would be
+			// clobbered by activation. Applies to prefix staging too:
+			// the module is what an operator imports on the NixOS host.
+			return writeNixOSModule(p, t, res)
+		}
 		defs = append(defs,
-			struct{ rel, body string }{"systemd/" + SystemdDaemonUnit, daemonUnit(t)},
+			struct{ rel, body string }{"systemd/" + SystemdDaemonUnit, daemonUnit(t, p)},
 			struct{ rel, body string }{"systemd/tsapprove-ui.service", uiUnit(t, p)})
 	default:
 		return fmt.Errorf("setup: no service definitions for %s", goos)
