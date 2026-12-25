@@ -191,6 +191,25 @@ audit log and in the caller's terminal. The page shows exactly `Render(statement
 the same function the daemon uses when logging, so "what you saw" is a testable
 equality.
 
+#### The executable is a file, not a string (TSA-02)
+
+The statement binds argv bytes; the executable itself is pinned separately. At
+submission the daemon requires an **absolute `argv[0]`** (no bare or relative
+names, so `exec.Command` never consults the daemon's `PATH`), resolves
+symlinks, and captures the file identity — device, inode, parent-directory
+identity, size, mtime, mode, owner — of the file that path names. The approval
+page shows that resolved path, its owner and mode, and a prominent warning
+when the executable or any directory on its resolved path is writable by a
+non-root user ("executable not writable by root only").
+
+Immediately before dispatch the daemon re-inspects the executable and **fails
+closed** if the identity changed — a replaced file, a retargeted symlink, a
+swapped directory, or edited content all refuse to run and are recorded in the
+audit log as `exec-failed`. This catches the swap after the approval page was
+shown; it cannot see inside interpreters, packages, or config files the
+executable reads, which is exactly why the root-only-writable warning exists
+and why the operator is expected to read the command before approving.
+
 ---
 
 ## 4. Ceremony
@@ -349,7 +368,8 @@ environment), and deployment changes are deferred until the build has been revie
 
 1. Caller: `tsapprove sudo --reason "monthly patching" -- /usr/bin/apt-get upgrade -y` (shorthand: `tsapprove sudo -r "monthly patching" -- /usr/bin/apt-get upgrade -y`).
    It sends argv, cwd, reason to `tsapproved` over the unix socket and blocks for the
-   result. The daemon rejects oversized requests, empty argv, and NUL bytes.
+   result. The daemon rejects oversized requests, empty argv, NUL bytes, and a
+   relative or bare `argv[0]` (the executable must be an absolute path; §3).
 2. `tsapproved` creates a pending record: `id`, `statement`, `challenge`,
    `deadline = now + TTL` (default 300 s), and returns `id` and `statement_hash`.
 3. `tsapprove-ui` reads the pending list, renders `Render(statement)` at `/a/<id>`,
@@ -374,9 +394,11 @@ environment), and deployment changes are deferred until the build has been revie
      approval was presented from** (`DeviceMismatch` otherwise);
    - the verified assertion's challenge equals `SHA-256("tsapprove/challenge/v1\0" || statement)`;
    - `now <= expires_at`.
-6. Atomically: mark consumed, append the audit entry, spawn
-   `exec.Command` (`execve(argv[0], argv, env)`) with `cwd`, output captured with size
-   caps, process group killed on timeout, exit code and truncated output recorded.
+6. Atomically: mark consumed, append the audit entry, re-check the captured
+   executable identity (§3, TSA-02) — refuse and record `exec-failed` if the
+   file changed after approval — then `exec.Command` (`execve(argv[0], argv, env)`) with
+   `cwd`, output captured with size caps, process group killed on timeout, exit code
+   and truncated output recorded.
 7. Caller receives `{status, exit_code, stdout, stderr}`.
 
 Deny is a button on the same page: pending → denied, caller returns denied.
