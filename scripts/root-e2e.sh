@@ -55,6 +55,9 @@ DAEMON_PID=""
 SUDO_PID=""
 mkdir -p "$BIN"
 : >"$KNOWN_IDS"
+# mktemp creates $WORK 700 root-only; the unprivileged requester user must
+# traverse into it and execute the binaries, so open those two dirs.
+chmod 755 "$WORK" "$BIN"
 step() { echo "== $*"; }
 fail() { echo "FAIL: $*"; exit 1; }
 note() { echo "   $*"; }
