@@ -328,8 +328,9 @@ Both profiles are pinned byte-for-byte by golden-file tests
 structurally validated (section/key=value parse, no duplicate directives)
 on the staged output. These are **generation-side** checks: no systemd
 runs in the test environment, so generated units are valid by construction
-and pinned, but `systemd-analyze verify` on a Linux runner is a CI
-follow-up, not something this host can run.
+and pinned. The semantic check — `systemd-analyze verify` on the generated
+units, the goldens, and the packaging copies — runs in CI's `root-e2e` job
+(§7), the one place a Linux systemd binary exists.
 
 ### NixOS provisioning (TSA-16)
 
@@ -731,6 +732,28 @@ Notes on the split:
 
 The proofs live in the repo, run in CI (`dafny verify`, `quint verify` / `apalache`,
 `go test -race`), and fail the build. A proof that is not in CI is a comment.
+
+#### The root CI job (`root-e2e`, informational)
+
+Some obligations are about *being* root, which no unprivileged runner can
+discharge: config/state/socket ownership checks (TSA-13) are vacuous or
+skipped when the test process is not uid 0, and a daemon that has never
+run as root has never executed an approved command as root. The `root-e2e`
+CI job (`scripts/root-e2e.sh` in a `golang` container, running as real
+root) covers that ground offline, with no tailnet: real-root `setup`
+prefix staging (root-owned `0600` config, real group/UI-user resolution,
+idempotent rerun); the TSA-13 refusal cases (non-root-owned or
+group-readable or symlinked config, non-root-owned state dir, symlinked
+socket dir); a real root daemon on a `root:<group>` `0660` socket
+exercising enroll → approve → real execution and deny through the socket
+with a synthetic passkey; the TSA-02 warning and replaced-executable
+refusal; `audit verify`; and `systemd-analyze verify` on the generated,
+golden, and packaging units (closing the TSA-16 follow-up in §4). It does
+not cover a system install (`setup --apply` registering services needs
+systemd as PID 1), the interactive Tailscale login or UI, or `-service`
+launch verification. The job is informational (`continue-on-error`, in no
+job's `needs`) until it has a stable track record; it must not gate a
+release.
 
 ---
 
