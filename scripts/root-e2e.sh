@@ -43,6 +43,10 @@ DEVICE="roote2e-device"
 WORK="$(mktemp -d /tmp/tsapprove-root-e2e.XXXXXX)"
 PREFIX="$WORK/prefix"
 BIN="$WORK/bin"
+# In the CI container git's VCS stamping fails on the runner-mounted checkout
+# ("error obtaining VCS status: exit status 128" — ownership check); this e2e
+# does not depend on stamped VCS info, so drop it rather than fight git there.
+export GOFLAGS="${GOFLAGS:+$GOFLAGS }-buildvcs=false"
 SOCK="$PREFIX/var/run/tsapprove/control.sock"
 CFG="$PREFIX/etc/tsapprove/config.toml"
 STATE="$BIN/helper-state.json"
